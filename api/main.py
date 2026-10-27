@@ -19,7 +19,7 @@ from photogrammetry.config import QUALITY_PRESETS
 from photogrammetry.tools import PROJECT_ROOT
 
 from .auth import verify_api_key
-from .jobs import Job, create_job, get_job, list_jobs, new_job_id
+from .jobs import create_job, get_job, job_summary, list_jobs, new_job_id
 
 UPLOAD_ROOT = PROJECT_ROOT / "api_uploads"
 OUTPUT_ROOT = PROJECT_ROOT / "api_output"
@@ -40,6 +40,7 @@ async def submit_job(
     formats: str = Form("glb,stl,ply"),
     scale: float = Form(1.0),
     name: str | None = Form(None),
+    webhook_url: str | None = Form(None, description="작업 완료 시 결과를 POST로 전달받을 URL"),
 ):
     if quality not in QUALITY_PRESETS:
         raise HTTPException(400, f"quality는 {list(QUALITY_PRESETS)} 중 하나여야 합니다.")
@@ -56,13 +57,13 @@ async def submit_job(
     cfg.scale = scale
     cfg.keep_workspace = False  # 처리 후 work/ 폴더(프레임, COLMAP DB 등) 자동 삭제
 
-    job = create_job(job_id, images_dir, OUTPUT_ROOT / job_id, name, cfg)
-    return _job_summary(job)
+    job = create_job(job_id, images_dir, OUTPUT_ROOT / job_id, name, cfg, webhook_url=webhook_url)
+    return job_summary(job)
 
 
 @app.get("/jobs")
 async def get_jobs():
-    return [_job_summary(j) for j in list_jobs()]
+    return [job_summary(j) for j in list_jobs()]
 
 
 @app.get("/jobs/{job_id}")
@@ -70,7 +71,7 @@ async def get_job_status(job_id: str):
     job = get_job(job_id)
     if job is None:
         raise HTTPException(404, "작업을 찾을 수 없습니다.")
-    return _job_summary(job)
+    return job_summary(job)
 
 
 @app.get("/jobs/{job_id}/files/{fmt}")
@@ -82,15 +83,3 @@ async def download_file(job_id: str, fmt: str):
     if not path or not Path(path).exists():
         raise HTTPException(404, f"{fmt} 파일이 없습니다.")
     return FileResponse(path)
-
-
-def _job_summary(job: Job) -> dict:
-    return {
-        "job_id": job.id,
-        "status": job.status,
-        "created_at": job.created_at,
-        "started_at": job.started_at,
-        "finished_at": job.finished_at,
-        "result": job.result,
-        "error": job.error,
-    }

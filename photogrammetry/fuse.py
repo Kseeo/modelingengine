@@ -47,7 +47,8 @@ class GsJob:
         focus, dist = res
         job = {"dense_dir": str(dense_dir), "mask_dir": str(mask_dir), "out_dir": str(self.out),
                "center": focus.tolist(), "radius": cfg.crop_radius_factor * dist,
-               "iters": cfg.gs_iters, "max_views": cfg.gs_max_views, "image_size": cfg.gs_image_size}
+               "iters": cfg.gs_iters, "max_views": cfg.gs_max_views, "image_size": cfg.gs_image_size,
+               "tsdf_res": cfg.gs_tsdf_res}
         job_file = self.out / "job.json"
         job_file.write_text(json.dumps(job), encoding="utf-8")
         self.log_fh = open(self.out / "gs.log", "w", encoding="utf-8")

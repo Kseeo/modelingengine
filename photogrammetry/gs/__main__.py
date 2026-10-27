@@ -121,7 +121,7 @@ def run(job: dict) -> dict:
             views = _subset(views, good)
         depths, alphas = mesh_mod.render_depths(splats, views)
         valid = (alphas > 0.5) & (F.max_pool2d(views.masks[:, None], 5, 1, 2)[:, 0] > 0.5)
-        shape = mesh_mod.tsdf_mesh(depths, valid, views, center, radius, TSDF_RES, hull)
+        shape = mesh_mod.tsdf_mesh(depths, valid, views, center, radius, job.get("tsdf_res", TSDF_RES), hull)
         shape = mesh_mod.clean(shape, center, radius)
         shape.export(out / "mesh.ply")
     log.info("메쉬: %d verts, %d faces (TSDF 뷰 %d장)", len(shape.vertices), len(shape.faces), len(views))

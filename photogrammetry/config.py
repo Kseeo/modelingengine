@@ -4,11 +4,18 @@ from __future__ import annotations
 from dataclasses import dataclass, field, asdict
 
 QUALITY_PRESETS = {
+    # 실측 결과 반영(2026-10-27): refine_mesh 켜면 mvs 시간 ~5배(15→76s) 대신 얼굴 수 +132%.
+    # dense_method=fused(2DGS)는 watertight 보장을 위해 켬 — TSDF 해상도는 기본값(256) 유지
+    # (384/512까지 올려봤지만 "이렇게까지 고밀도일 필요는 없다"는 판단으로 기본값으로 확정).
+    # mesh_hook(2DGS 합성)이 있을 때 refine_mesh는 mvs.py에서 자동으로 건너뜀(결과가 버려지므로).
+    # 사용자 확인 후 turbo 기본값으로 채택.
     "turbo": dict(feature_max_image_size=800, feature_max_num=2000, video_pair_matching=True,
                   mvs_view_stride=2,
-                  densify_resolution_level=2, densify_iters=2, densify_geometric_iters=1,
-                  refine_mesh=False, texture_resolution_level=0, texture_max_faces=200_000,
-                  texture_smoothness=1.0),
+                  densify_resolution_level=1, densify_iters=2, densify_geometric_iters=1,
+                  refine_mesh=True, refine_max_face_area=4,
+                  texture_resolution_level=1, texture_max_faces=200_000,
+                  texture_smoothness=1.0, crease_shading=True,
+                  dense_method="fused"),
     "fast": dict(densify_resolution_level=2, refine_mesh=False, texture_resolution_level=1),
     "normal": dict(densify_resolution_level=1, refine_mesh=True, refine_resolution_level=1),
     "high": dict(densify_resolution_level=0, densify_max_resolution=4096, refine_mesh=True,
@@ -59,15 +66,17 @@ class PipelineConfig:
     gs_max_views: int = 60               # 학습 뷰 수 (메쉬 융합은 전체 사용)
     gs_image_size: int = 960             # 학습 해상도 (긴 변)
     gs_timeout_sec: float = 300.0
+    gs_tsdf_res: int = 256               # TSDF 복셀 그리드 해상도 (클수록 2DGS 메쉬 밀도↑, O(res^3) 비용)
     fuse_lambda: float = 30.0            # 클수록 MVS 곡률을 넓게 평활해 반영
     fuse_support_tol: float = 0.01       # MVS 근거 거리 (대각 비율)
 
     # ---- MVS (OpenMVS) ----
     densify_resolution_level: int = 1    # 0=원본, 1=1/2, 2=1/4
     densify_max_resolution: int = 2560
-    densify_number_views_fuse: int = 3
+    densify_number_views_fuse: int = 2   # 낮을수록 점 융합 기준이 느슨해져 밀도↑ (OpenMVS 기본값)
     densify_iters: int = 3
     densify_geometric_iters: int = 2
+    mesh_min_point_distance: float = 1.0 # ReconstructMesh 삼각화 시 점 간 최소 거리(px, 작을수록 메쉬 밀도↑)
     mesh_decimate: float = 1.0
     crop_to_focus: bool = True           # 촬영 대상 주변만 유지
     crop_radius_factor: float = 0.5      # 반경 = 카메라-대상 거리 × 값
@@ -75,12 +84,16 @@ class PipelineConfig:
     keep_largest_component: bool = True
     refine_mesh: bool = True
     refine_resolution_level: int = 1
+    refine_max_face_area: int = 16       # 투영 면적이 이보다 큰 면만 세분화 (작을수록 디테일 추가↑, OpenMVS 기본 32)
     texture: bool = True
     texture_resolution_level: int = 0
     texture_max_faces: int = 0           # 0 = 축소 안 함
     texture_smoothness: float = 0.1
     texture_seam_leveling: bool = False  # 이 OpenMVS 빌드에서 켜면 텍스처에 검은 얼룩 (Linux 포함, 플랫폼 무관)
     color_balance: bool = True           # 이미지별 노출·WB 보정 (SfM 트랙 기반, seam leveling 대체)
+    crease_shading: bool = False         # 저폴리를 가리는 눈속임: 텍스처 색상 경계를 눌러 가짜 굴곡(cavity) 음영 추가
+    crease_shading_strength: float = 0.35
+    crease_shading_threshold: float = 300.0  # 이 이하(옅은 굴곡/잡음)는 무시, 짙은 edge만 적용
     max_threads: int = 0                 # 0 = 모든 코어
 
     # ---- 출력 ----

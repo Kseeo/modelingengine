@@ -144,6 +144,37 @@ def inpaint_empty_texture(obj_path: Path, tol: int = 24) -> None:
         cv2.imwrite(str(img_path), filled)
 
 
+def fake_crease_shading(obj_path: Path, strength: float = 0.35, blur_px: float = 1.5,
+                        threshold: float = 150.0) -> None:
+    """저폴리 메쉬에서도 굴곡이 있는 것처럼 보이도록, 텍스처 색상 경계 중 밝은→어두운 쪽으로
+    꺾이는 가장자리를 더 눌러 가짜 음영(cavity shading)을 입힌다. 지오메트리는 건드리지 않는
+    순수 이미지 후처리라 텍스처 단계 대비 추가 비용이 거의 없다.
+
+    threshold: 이 값(라플라시안 크기) 이하인 옅은 굴곡/텍스처 잡음은 무시하고,
+    그 이상인 짙은 edge만 세기에 비례해 어둡게 누른다 (실측 기준 일반 텍스처의 상위 1~2% 수준).
+    """
+    mtl_path = obj_path.with_suffix(".mtl")
+    if not mtl_path.is_file():
+        return
+    images = [obj_path.parent / m.group(1) for m in re.finditer(r"^map_Kd\s+(.+)$", mtl_path.read_text(), re.MULTILINE)]
+    for img_path in images:
+        img = cv2.imread(str(img_path))
+        if img is None:
+            continue
+        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY).astype(np.float32)
+        lap = cv2.Laplacian(gray, cv2.CV_32F, ksize=3)
+        groove = np.clip(-lap, 0, None)  # 밝은 곳 -> 어두운 곳으로 꺾이는 가장자리만 (반대쪽은 그대로)
+        groove = np.clip(groove - threshold, 0, None)  # 옅은 굴곡은 버림, 남은 건 임계값만큼 당겨서 세기 유지
+        peak = groove.max()
+        if peak <= 0:
+            continue
+        groove = cv2.GaussianBlur(groove, (0, 0), blur_px)
+        groove /= max(groove.max(), 1e-6)
+        shade = 1.0 - strength * groove
+        out = (img.astype(np.float32) * shade[..., None]).clip(0, 255).astype(np.uint8)
+        cv2.imwrite(str(img_path), out)
+
+
 def run_mvs(openmvs_dir: Path, dense_dir: Path, work: Path, cfg: PipelineConfig,
             depth_dir: Path | None = None, seg: tuple[Path, Path] | None = None,
             mesh_hook=None, laps: Laps | None = None) -> tuple[Path, Path]:
@@ -194,7 +225,8 @@ def run_mvs(openmvs_dir: Path, dense_dir: Path, work: Path, cfg: PipelineConfig,
     log.info("[MVS 3/5] 표면 메쉬 복원 (Delaunay + graph-cut)")
     mesh_scene = mvs / "scene_mesh.mvs"
     tool("ReconstructMesh", "-i", dense_scene, "-p", dense_ply, "-o", mesh_scene,
-         "--decimate", str(cfg.mesh_decimate), "--crop-to-roi", "0")
+         "--decimate", str(cfg.mesh_decimate), "--min-point-distance", str(cfg.mesh_min_point_distance),
+         "--crop-to-roi", "0")
     mesh = _output_mesh(mesh_scene, ".ply")
     if seg is not None:
         mesh = carve_by_masks(mesh, dense_dir / "sparse", seg[1], cfg, mvs / "scene_mesh_carve.ply")
@@ -205,16 +237,21 @@ def run_mvs(openmvs_dir: Path, dense_dir: Path, work: Path, cfg: PipelineConfig,
         mesh = keep_largest_component(mesh, mvs / "scene_mesh_clean.ply")
     laps.lap("mesh")
 
-    if cfg.refine_mesh:
+    if cfg.refine_mesh and mesh_hook is None:
         log.info("[MVS 4/5] 메쉬 정밀화 (광도 일관성 기반)")
         refine_scene = mvs / "scene_refine.mvs"
         try:
             tool("RefineMesh", "-i", dense_scene, "-m", mesh, "-o", refine_scene,
-                 "--resolution-level", str(cfg.refine_resolution_level))
+                 "--resolution-level", str(cfg.refine_resolution_level),
+                 "--max-face-area", str(cfg.refine_max_face_area),
+                 "--decimate", "1")  # 기본값(0=auto)이 세분화 전에 먼저 메쉬를 줄여버려 밀도가 오히려 줄어듦
             mesh = _output_mesh(refine_scene, ".ply")
         except ToolError as e:
             log.warning("메쉬 정밀화 실패, 정밀화 전 메쉬를 사용합니다: %s", str(e).splitlines()[0])
         laps.lap("refine")
+    elif mesh_hook is not None:
+        # mesh_hook(2DGS 합성)이 이 메쉬를 자기 지오메트리로 덮어써서 정밀화 결과가 버려짐 → 건너뜀
+        log.info("[MVS 4/5] 메쉬 정밀화 건너뜀 (2DGS 합성이 지오메트리를 대체함)")
     else:
         log.info("[MVS 4/5] 메쉬 정밀화 건너뜀")
     if mesh_hook is not None:
@@ -256,6 +293,8 @@ def run_mvs(openmvs_dir: Path, dense_dir: Path, work: Path, cfg: PipelineConfig,
             tool("TextureMesh", *args, *extra)
             textured = _output_mesh(tex_scene, ".obj")
             inpaint_empty_texture(textured)
+            if cfg.crease_shading:
+                fake_crease_shading(textured, cfg.crease_shading_strength, threshold=cfg.crease_shading_threshold)
             break
         except ToolError as e:
             log.warning("텍스처 매핑 실패 (%d/%d): %s", i + 1, len(attempts), str(e).splitlines()[0])

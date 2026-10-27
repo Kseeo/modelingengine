@@ -9,6 +9,7 @@ import shutil
 import tempfile
 import time
 from pathlib import Path
+from typing import Callable
 
 from . import inputs
 from .color import balance_colors
@@ -44,11 +45,27 @@ def _workspace(output_dir: Path, name: str) -> Path:
     raise RuntimeError("ASCII 작업 경로를 찾을 수 없습니다. 환경변수 PG_WORK_ROOT를 지정하세요.")
 
 
+_STAGES = ("input", "sfm", "mvs", "export")
+
+
 def reconstruct(input_path: str | Path, output_dir: str | Path, name: str | None = None,
-                config: PipelineConfig | None = None) -> dict:
-    """영상 또는 이미지 폴더 → GLB/STL. 결과 요약 dict 반환 (report.json에도 저장)."""
+                config: PipelineConfig | None = None,
+                on_progress: Callable[[str, int, int], None] | None = None) -> dict:
+    """영상 또는 이미지 폴더 → GLB/STL. 결과 요약 dict 반환 (report.json에도 저장).
+
+    on_progress(stage, step, total_steps)는 각 단계 시작 시 호출된다.
+    stage는 "input"|"sfm"|"mvs"|"export" 중 하나.
+    """
     cfg = config or PipelineConfig()
     t0 = time.time()
+
+    def progress(stage: str) -> None:
+        if on_progress is None:
+            return
+        try:
+            on_progress(stage, _STAGES.index(stage) + 1, len(_STAGES))
+        except Exception:  # noqa: BLE001
+            log.warning("progress 콜백 실패", exc_info=True)
     input_path = Path(input_path).resolve()
     output_dir = Path(output_dir).resolve()
     kind, src = inputs.classify_input(input_path)
@@ -64,6 +81,7 @@ def reconstruct(input_path: str | Path, output_dir: str | Path, name: str | None
     images_dir = fresh_dir(work / "images")
 
     log.info("=== [1/4] 입력 준비 (%s) ===", kind)
+    progress("input")
     if kind == "video":
         imgs = inputs.extract_frames(src, images_dir, cfg.frame_interval_sec, cfg.pick_sharpest,
                                      cfg.max_image_size, cfg.video_min_sec, cfg.video_max_sec)
@@ -76,6 +94,7 @@ def reconstruct(input_path: str | Path, output_dir: str | Path, name: str | None
 
     timings = {"input": round(time.time() - t0, 1)}
     log.info("=== [2/4] SfM: 카메라 포즈 추정 ===")
+    progress("sfm")
     seg = SegmentJob(images_dir, work / "seg_raw", cfg, work / "segment.log") if cfg.seg_masks else None
     sfm_laps = Laps()
     try:
@@ -125,6 +144,7 @@ def reconstruct(input_path: str | Path, output_dir: str | Path, name: str | None
         return fused
 
     log.info("=== [3/4] Dense: MVS%s + 메쉬 + 텍스처 ===", " ∥ 2DGS 합성" if gs else "")
+    progress("mvs")
     try:
         mesh_path, shape_path = run_mvs(openmvs, sfm.dense_dir, work, cfg, sfm.depth_dir, seg_dirs,
                                         fuse_hook if gs else None, laps=mvs_laps)
@@ -134,6 +154,7 @@ def reconstruct(input_path: str | Path, output_dir: str | Path, name: str | None
 
     timings["mvs"] = round(time.time() - t0 - sum(timings.values()), 1)
     log.info("=== [4/4] 내보내기 ===")
+    progress("export")
     info = export_models(mesh_path, output_dir, name, cfg.formats, cfg.scale, cfg.place_on_ground,
                          shape_path=shape_path, color_source=work / "mvs" / "scene_dense.ply")
 
