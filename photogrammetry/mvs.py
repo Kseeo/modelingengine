@@ -11,6 +11,7 @@ import numpy as np
 import trimesh
 
 from .config import PipelineConfig
+from .hole_fill import fill_mesh_holes
 from .plyio import points_and_colors, read_vertex_ply, write_vertex_subset
 from .segment import carve_by_masks
 from .sfm import camera_focus, make_focus_masks
@@ -257,6 +258,13 @@ def run_mvs(openmvs_dir: Path, dense_dir: Path, work: Path, cfg: PipelineConfig,
     if mesh_hook is not None:
         mesh = mesh_hook(mesh)
         laps.lap("mesh_hook")
+    elif cfg.fill_holes:
+        log.info("[MVS 4.7/5] 구멍 메움 (biharmonic 패치)")
+        try:
+            mesh = fill_mesh_holes(mesh, mvs / "scene_mesh_filled.ply")
+        except Exception as e:  # noqa: BLE001
+            log.warning("구멍 메움 실패, 메움 전 메쉬를 사용합니다: %s", e)
+        laps.lap("fill_holes")
 
     if not cfg.texture:
         log.info("[MVS 5/5] 텍스처 매핑 건너뜀")

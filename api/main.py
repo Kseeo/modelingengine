@@ -36,7 +36,7 @@ app = FastAPI(
 @app.post("/jobs")
 async def submit_job(
     files: list[UploadFile] = File(..., description="사진 파일들 (20~100여장)"),
-    quality: str = Form("turbo"),
+    quality: str = Form("normal"),
     formats: str = Form("glb,stl,ply"),
     scale: float = Form(1.0),
     name: str | None = Form(None),

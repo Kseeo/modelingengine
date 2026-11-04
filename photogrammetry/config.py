@@ -9,9 +9,13 @@ QUALITY_PRESETS = {
     # (384/512까지 올려봤지만 "이렇게까지 고밀도일 필요는 없다"는 판단으로 기본값으로 확정).
     # mesh_hook(2DGS 합성)이 있을 때 refine_mesh는 mvs.py에서 자동으로 건너뜀(결과가 버려지므로).
     # 사용자 확인 후 turbo 기본값으로 채택.
-    "turbo": dict(feature_max_image_size=800, feature_max_num=2000, video_pair_matching=True,
-                  mvs_view_stride=2,
-                  densify_resolution_level=1, densify_iters=2, densify_geometric_iters=1,
+    # 2026-11-03: mvs_view_stride=2/iters 축소는 MVS를 GS(학습 ~100s)보다 훨씬 거칠게 만들어
+    # mvs_agree가 0.7 임계값을 반반으로 넘나듦(fused 합성이 수시로 2DGS 단독 폴백) → 기본값(풀뷰·풀iters)으로
+    # 복원. MVS는 GS와 병렬 실행되고 GS가 병목이라 이 변경으로 전체 시간은 거의 늘지 않음.
+    # feature_max_image_size/num 제한도 SfM 포인트 수를 절반 이하로 줄여(normal 3625 vs 2050) MVS
+    # 전체 정밀도를 깎고 있었음 → video_pair_matching만 남기고 해제(해제해도 매칭은 여전히 pair 방식).
+    "turbo": dict(video_pair_matching=True,
+                  densify_resolution_level=1,
                   refine_mesh=True, refine_max_face_area=4,
                   texture_resolution_level=1, texture_max_faces=200_000,
                   texture_smoothness=1.0, crease_shading=True,
@@ -82,6 +86,7 @@ class PipelineConfig:
     crop_radius_factor: float = 0.5      # 반경 = 카메라-대상 거리 × 값
     mvs_mask: bool = True
     keep_largest_component: bool = True
+    fill_holes: bool = True              # refine 이후 작은/중간 구멍을 biharmonic 패치로 메움 (2DGS 미사용 시)
     refine_mesh: bool = True
     refine_resolution_level: int = 1
     refine_max_face_area: int = 16       # 투영 면적이 이보다 큰 면만 세분화 (작을수록 디테일 추가↑, OpenMVS 기본 32)
