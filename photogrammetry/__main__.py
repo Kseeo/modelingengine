@@ -28,7 +28,7 @@ def main(argv=None) -> int:
     ap.add_argument("input", nargs="?", help="영상 파일 또는 이미지 폴더 (생략 시 data/ 일괄 처리)")
     ap.add_argument("-o", "--output", default=str(PROJECT_ROOT / "output"), help="출력 폴더 (기본: output/)")
     ap.add_argument("--name", help="출력 파일 이름 (기본: 입력 이름)")
-    ap.add_argument("--quality", choices=QUALITY_PRESETS, default="normal", help="기본 normal (turbo의 2DGS 융합은 형상 품질 이슈로 당분간 기본값에서 제외)")
+    ap.add_argument("--quality", choices=QUALITY_PRESETS, default="normal", help="기본 normal (2DGS fused dense는 모든 품질 프리셋 공통 기본값)")
     ap.add_argument("--formats", default="glb,stl,ply", help="쉼표 구분: glb,stl,ply(정점 색),obj")
     ap.add_argument("--scale", type=float, default=1.0, help="출력 배율 (SfM 결과는 임의 스케일)")
     ap.add_argument("-v", "--verbose", action="store_true", help="외부 도구 출력까지 표시")

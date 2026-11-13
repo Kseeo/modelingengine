@@ -238,33 +238,40 @@ def run_mvs(openmvs_dir: Path, dense_dir: Path, work: Path, cfg: PipelineConfig,
         mesh = keep_largest_component(mesh, mvs / "scene_mesh_clean.ply")
     laps.lap("mesh")
 
-    if cfg.refine_mesh and mesh_hook is None:
-        log.info("[MVS 4/5] 메쉬 정밀화 (광도 일관성 기반)")
-        refine_scene = mvs / "scene_refine.mvs"
-        try:
-            tool("RefineMesh", "-i", dense_scene, "-m", mesh, "-o", refine_scene,
-                 "--resolution-level", str(cfg.refine_resolution_level),
-                 "--max-face-area", str(cfg.refine_max_face_area),
-                 "--decimate", "1")  # 기본값(0=auto)이 세분화 전에 먼저 메쉬를 줄여버려 밀도가 오히려 줄어듦
-            mesh = _output_mesh(refine_scene, ".ply")
-        except ToolError as e:
-            log.warning("메쉬 정밀화 실패, 정밀화 전 메쉬를 사용합니다: %s", str(e).splitlines()[0])
-        laps.lap("refine")
-    elif mesh_hook is not None:
-        # mesh_hook(2DGS 합성)이 이 메쉬를 자기 지오메트리로 덮어써서 정밀화 결과가 버려짐 → 건너뜀
-        log.info("[MVS 4/5] 메쉬 정밀화 건너뜀 (2DGS 합성이 지오메트리를 대체함)")
-    else:
-        log.info("[MVS 4/5] 메쉬 정밀화 건너뜀")
+    fused = False
     if mesh_hook is not None:
-        mesh = mesh_hook(mesh)
+        # 2DGS 합성이 지오메트리를 대체하면 정밀화 결과가 버려지므로 합성을 먼저 시도하고,
+        # 합성이 안 됐을 때(2DGS 실패·시간 초과·hull 거부)만 아래 MVS 정밀화·구멍 메움으로 진행
+        hooked = mesh_hook(mesh)
         laps.lap("mesh_hook")
-    elif cfg.fill_holes:
-        log.info("[MVS 4.7/5] 구멍 메움 (biharmonic 패치)")
-        try:
-            mesh = fill_mesh_holes(mesh, mvs / "scene_mesh_filled.ply")
-        except Exception as e:  # noqa: BLE001
-            log.warning("구멍 메움 실패, 메움 전 메쉬를 사용합니다: %s", e)
-        laps.lap("fill_holes")
+        fused = hooked != mesh
+        if fused:
+            mesh = hooked
+            log.info("[MVS 4/5] 메쉬 정밀화 건너뜀 (2DGS 합성이 지오메트리를 대체함)")
+        else:
+            log.info("2DGS 합성 결과 없음 → MVS 메쉬를 정밀화·구멍 메움해 사용")
+    if not fused:
+        if cfg.refine_mesh:
+            log.info("[MVS 4/5] 메쉬 정밀화 (광도 일관성 기반)")
+            refine_scene = mvs / "scene_refine.mvs"
+            try:
+                tool("RefineMesh", "-i", dense_scene, "-m", mesh, "-o", refine_scene,
+                     "--resolution-level", str(cfg.refine_resolution_level),
+                     "--max-face-area", str(cfg.refine_max_face_area),
+                     "--decimate", "1")  # 기본값(0=auto)이 세분화 전에 먼저 메쉬를 줄여버려 밀도가 오히려 줄어듦
+                mesh = _output_mesh(refine_scene, ".ply")
+            except ToolError as e:
+                log.warning("메쉬 정밀화 실패, 정밀화 전 메쉬를 사용합니다: %s", str(e).splitlines()[0])
+            laps.lap("refine")
+        else:
+            log.info("[MVS 4/5] 메쉬 정밀화 건너뜀")
+        if cfg.fill_holes:
+            log.info("[MVS 4.7/5] 구멍 메움 (biharmonic 패치)")
+            try:
+                mesh = fill_mesh_holes(mesh, mvs / "scene_mesh_filled.ply")
+            except Exception as e:  # noqa: BLE001
+                log.warning("구멍 메움 실패, 메움 전 메쉬를 사용합니다: %s", e)
+            laps.lap("fill_holes")
 
     if not cfg.texture:
         log.info("[MVS 5/5] 텍스처 매핑 건너뜀")

@@ -22,7 +22,9 @@ log = logging.getLogger(__name__)
 
 MIN_LOOP_LEN = 3        # 이보다 짧은 경계 루프는 메쉬 잡티로 보고 버림
 MIN_LOOP_SPAN_REL = 0.003  # 메쉬 대각선 대비 이보다 작은 bbox 대각선인 루프도 잡티로 버림
-MAX_LOOP_SPAN_REL = 0.4    # 이보다 큰 루프는 평면 투영 근사가 깨짐(비평면 구조적 구멍) → 건너뜀
+MAX_LOOP_SPAN_REL = 0.8    # 메쉬 전체 규모의 루프는 구멍이 아니라 열린 판 → 건너뜀
+                           # (비평면 여부는 크기가 아니라 투영 다각형 유효성으로 판단: _triangulate_loop)
+PROJ_AREA_TOL = 0.02       # earcut 면적 합이 투영 다각형 면적과 이 비율 넘게 다르면 투영이 꼬인 것
 RING_EXPAND = 2          # 패치-원본 이음새를 부드럽게 하기 위해 자유 영역을 몇 링 확장할지
 def _subdivide_interior(pts3d: np.ndarray, faces: np.ndarray, n_loop: int,
                         target_edge: float) -> tuple[np.ndarray, np.ndarray]:
@@ -45,46 +47,44 @@ def _subdivide_interior(pts3d: np.ndarray, faces: np.ndarray, n_loop: int,
 
 
 def _boundary_loops(mesh: trimesh.Trimesh) -> list[np.ndarray]:
-    """경계 엣지 그래프를 순회해 단순 폐곡선(정점 index 순서)만 추출. 분기(비매니폴드)는 버림."""
-    edges = mesh.edges_sorted
-    uniq, counts = np.unique(edges, axis=0, return_counts=True)
-    boundary = uniq[counts == 1]
+    """경계 half-edge(면 방향 그대로 a→b)를 따라 단순 폐곡선 추출. 루프 순서 = 메쉬 경계 방향.
+
+    bowtie 정점(두 구멍이 한 정점에서 만남)은 같은 정점을 다시 만나는 순간 그 구간을 별도 루프로
+    잘라내 단순 루프들로 나눈다. 방향이 어긋나 닫히지 않는 경계(면 방향 불일치)는 버림.
+    """
+    f = np.asarray(mesh.faces, np.int64)
+    he = np.concatenate([f[:, [0, 1]], f[:, [1, 2]], f[:, [2, 0]]])
+    _, inv, counts = np.unique(np.sort(he, axis=1), axis=0, return_inverse=True, return_counts=True)
+    boundary = he[counts[inv.ravel()] == 1]
     if len(boundary) == 0:
         return []
 
-    adj: dict[int, list[int]] = {}
+    nxt: dict[int, list[int]] = {}
     for a, b in boundary:
-        adj.setdefault(int(a), []).append(int(b))
-        adj.setdefault(int(b), []).append(int(a))
+        nxt.setdefault(int(a), []).append(int(b))
 
-    # 분기(차수 != 2) 정점이 섞인 컴포넌트는 복잡한 비매니폴드 경계라 통째로 버림.
-    bad_nodes = {n for n, nbrs in adj.items() if len(nbrs) != 2}
-
-    visited: set[int] = set()
     loops: list[np.ndarray] = []
-    for start in list(adj):
-        if start in visited or start in bad_nodes:
-            continue
-        loop = [start]
-        visited.add(start)
-        prev, cur = None, start
-        ok = True
-        while True:
-            nbrs = [n for n in adj[cur] if n != prev]
-            if not nbrs:
-                ok = False
-                break
-            nxt = nbrs[0]
-            if nxt == start:
-                break
-            if nxt in bad_nodes or nxt in visited:
-                ok = False
-                break
-            loop.append(nxt)
-            visited.add(nxt)
-            prev, cur = cur, nxt
-        if ok and len(loop) >= MIN_LOOP_LEN:
-            loops.append(np.array(loop, dtype=np.int64))
+    for start in list(nxt):
+        while nxt[start]:
+            path, pos, cur = [start], {start: 0}, start
+            while True:
+                if not nxt.get(cur):
+                    break  # 닫히지 않는 경계 → 남은 경로 버림
+                n = nxt[cur].pop()
+                if n in pos:  # 폐곡선 완성 (bowtie면 중간 정점에서 닫힘)
+                    i = pos[n]
+                    loop = path[i:]
+                    if len(loop) >= MIN_LOOP_LEN:
+                        loops.append(np.array(loop, dtype=np.int64))
+                    for v in loop[1:]:
+                        del pos[v]
+                    path, cur = path[:i + 1], n
+                    if len(path) == 1:
+                        break
+                    continue
+                pos[n] = len(path)
+                path.append(n)
+                cur = n
     return loops
 
 

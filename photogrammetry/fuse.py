@@ -28,6 +28,8 @@ log = logging.getLogger(__name__)
 FUSE_SCREEN = 0.05  # 근거 없는 정점 오프셋 감쇠 가중치
 MVS_NEAR = 0.03     # 2DGS에서 이 거리(대각 비율) 안의 MVS 점만 근거로 사용
 MVS_MIN_AGREE = 0.7 # MVS 점 중 근거 비율이 이 미만이면 MVS 불신 → 2DGS 단독
+MIN_REFILL_SUPPORT = 0.2  # 2DGS 정점 중 MVS 근거 비율이 이 미만이면 덩어리 판별 불가 → 재보간 생략
+                          # (MVS가 표면 일부만 덮으면 근거 없는 영역 대부분이 재보간돼 2DGS 형상이 사라짐)
 
 
 
@@ -122,6 +124,20 @@ def _drop_spikes(mesh: trimesh.Trimesh, k: float = 6.0) -> trimesh.Trimesh:
     return _largest_component(mesh)
 
 
+def _finish(mesh: trimesh.Trimesh) -> trimesh.Trimesh:
+    """가시 제거로 생긴 구멍·잘린 단면을 메워 닫힌 메쉬로 (STL 출력용)."""
+    from .hole_fill import fill_holes  # hole_fill이 이 모듈을 import하므로 지연 import
+
+    mesh = _drop_spikes(mesh)
+    if mesh.is_watertight:
+        return mesh
+    try:
+        return fill_holes(mesh)
+    except Exception as e:  # noqa: BLE001
+        log.warning("합성 메쉬 구멍 메움 실패 → 열린 메쉬 사용: %s", e)
+        return mesh
+
+
 def fuse(gs_mesh: Path, mvs_mesh: Path, dst: Path, cfg: PipelineConfig,
          hull: Path | None = None, hull_voxel: float = 0.0) -> tuple[Path, dict]:
     """2DGS 메쉬를 MVS 큰 곡률로 보정 + MVS 근거 없이 hull 표면에 붙은 영역(덩어리) 재보간."""
@@ -136,10 +152,10 @@ def fuse(gs_mesh: Path, mvs_mesh: Path, dst: Path, cfg: PipelineConfig,
     mvs_agree = float(near.mean())
     if mvs_agree < MVS_MIN_AGREE:
         log.warning("MVS가 2DGS와 크게 어긋남 (일치 %.0f%%) → 2DGS 단독 사용", 100 * mvs_agree)
-        g = _drop_spikes(g)
+        g = _finish(g)
         g.export(dst)
         return dst, {"sec": round(time.time() - t0, 1), "mvs_agree": round(mvs_agree, 3), "skipped": "mvs_disagree",
-                     "faces": int(len(g.faces))}
+                     "faces": int(len(g.faces)), "watertight": bool(g.is_watertight)}
     q, qn = q[near], qn[near]  # 멀리 떨어진 MVS 판 조각 제외
     tree = cKDTree(q)
     a, lap = _adjacency(g)
@@ -153,7 +169,7 @@ def fuse(gs_mesh: Path, mvs_mesh: Path, dst: Path, cfg: PipelineConfig,
     d, i = tree.query(v, workers=-1)
     off = ((q[i] - v) * nrm).sum(1)
     agree = np.abs((qn[i] * nrm).sum(1)) > 0.5
-    valid = (d < 0.03 * diag) & agree
+    valid = (d < MVS_NEAR * diag) & agree
     # 근거 없는 정점은 이동량 0으로 감쇠 (MVS 없는 막이 벌어지는 것 방지)
     f, _ = cg(sp.diags(valid + FUSE_SCREEN * ~valid) + cfg.fuse_lambda * lap + 1e-6 * sp.eye(n_v),
               valid * off, maxiter=3000, rtol=1e-6)
@@ -170,6 +186,10 @@ def fuse(gs_mesh: Path, mvs_mesh: Path, dst: Path, cfg: PipelineConfig,
         hp, _ = trimesh.sample.sample_surface(trimesh.load(hull, process=False, force="mesh"), 400_000)
         on_hull = cKDTree(hp).query(v, workers=-1)[0] < 2 * hull_voxel  # 보정 전 2DGS 위치 기준
     free = ~sup & on_hull
+    if sup.mean() < MIN_REFILL_SUPPORT:
+        log.warning("MVS 근거가 2DGS 표면의 %.0f%%뿐이라 덩어리 재보간을 생략합니다 (2DGS 형상 유지).",
+                    100 * sup.mean())
+        free[:] = False
     for _ in range(2):  # 경계 2링 확장 → 이음새 완화
         free = free | ((a @ free.astype(float)) > 0)
     if free.any() and (~free).any():
@@ -178,11 +198,12 @@ def fuse(gs_mesh: Path, mvs_mesh: Path, dst: Path, cfg: PipelineConfig,
         x[fi] = splu(bi[fi][:, fi].tocsc()).solve(-(bi[fi][:, bo] @ x[bo]))
         out = trimesh.Trimesh(x, g.faces, process=False)
         trimesh.smoothing.filter_taubin(out, iterations=5)
-    out = _drop_spikes(out)
+    out = _finish(out)
     out.export(dst)
     stats = {"sec": round(time.time() - t0, 1), "mvs_agree": round(mvs_agree, 3), "mvs_supported": round(float(sup.mean()), 3),
              "on_hull": round(float(on_hull.mean()), 3),
-             "refilled": round(float(free.mean()), 3), "faces": int(len(out.faces))}
+             "refilled": round(float(free.mean()), 3), "faces": int(len(out.faces)),
+             "watertight": bool(out.is_watertight)}
     log.info("합성: MVS 근거 %.0f%%, 재보간 %.0f%% (%d faces, %.1fs)", 100 * stats["mvs_supported"],
              100 * stats["refilled"], stats["faces"], stats["sec"])
     return dst, stats

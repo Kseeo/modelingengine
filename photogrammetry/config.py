@@ -65,7 +65,7 @@ class PipelineConfig:
 
     # ---- Dense: 2DGS 마감 + MVS 곡률 합성 ----
     gpu_python: str = ""                 # 분할·2DGS용 (torch CUDA). 빈 값: PG_GPU_PYTHON 환경 변수
-    dense_method: str = "mvs"            # fused | mvs (MVS 단독은 구멍 발생 → fused로 2DGS 마감 보정, 실패 시 자동 mvs 폴백)
+    dense_method: str = "fused"          # fused | mvs (MVS 단독은 구멍 발생 → fused로 2DGS 마감 보정, 실패 시 자동 mvs 폴백)
     gs_iters: int = 6000
     gs_max_views: int = 60               # 학습 뷰 수 (메쉬 융합은 전체 사용)
     gs_image_size: int = 960             # 학습 해상도 (긴 변)
@@ -86,7 +86,7 @@ class PipelineConfig:
     crop_radius_factor: float = 0.5      # 반경 = 카메라-대상 거리 × 값
     mvs_mask: bool = True
     keep_largest_component: bool = True
-    fill_holes: bool = True              # refine 이후 작은/중간 구멍을 biharmonic 패치로 메움 (2DGS 미사용 시)
+    fill_holes: bool = True              # refine 이후 작은/중간 구멍을 biharmonic 패치로 메움 (2DGS 합성이 없을 때)
     refine_mesh: bool = True
     refine_resolution_level: int = 1
     refine_max_face_area: int = 16       # 투영 면적이 이보다 큰 면만 세분화 (작을수록 디테일 추가↑, OpenMVS 기본 32)
