@@ -21,7 +21,7 @@ from scipy.spatial import cKDTree
 from .config import PipelineConfig
 from .segment import gpu_python
 from .sfm import camera_focus
-from .tools import PROJECT_ROOT, fresh_dir
+from .tools import PROJECT_ROOT, disable_power_throttling, fresh_dir
 
 log = logging.getLogger(__name__)
 
@@ -61,6 +61,7 @@ class GsJob:
         try:
             self.proc = subprocess.Popen([python, "-m", "photogrammetry.gs", str(job_file)],
                                          cwd=PROJECT_ROOT, env=env, stdout=self.log_fh, stderr=subprocess.STDOUT)
+            disable_power_throttling(self.proc)
             log.info("2DGS 시작 (백그라운드, MVS와 병렬)")
         except OSError as e:
             log.warning("2DGS 워커 실행 실패: %s", e)

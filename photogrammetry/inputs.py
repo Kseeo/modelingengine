@@ -48,6 +48,9 @@ def list_images(folder: Path) -> list[Path]:
     return sorted(p for p in folder.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_EXTS)
 
 
+SHARP_CANDIDATES = 8  # 구간당 선명도 평가 후보 수
+
+
 def _sharpness(frame: np.ndarray) -> float:
     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
     h, w = gray.shape
@@ -86,8 +89,13 @@ def _open_video(video: Path) -> tuple[cv2.VideoCapture, Path | None]:
 
 
 def extract_frames(video: Path, out_dir: Path, interval: float = 0.5, pick_sharpest: bool = True,
-                   max_size: int = 3200, min_sec: float = 30.0, max_sec: float = 60.0) -> list[Path]:
-    """interval(초) 구간마다 1장 저장. pick_sharpest면 구간 내 최선명 프레임."""
+                   max_size: int = 3200, min_sec: float = 30.0, max_sec: float = 60.0,
+                   max_frames: int = 0) -> list[Path]:
+    """interval(초) 구간마다 1장 저장. pick_sharpest면 구간 내 최선명 프레임.
+
+    max_frames > 0이고 영상이 길어 장수가 넘치면 간격을 넓혀 전 구간에서 고르게 max_frames장을 뽑는다
+    (MVS 시간은 장수에 비례하므로 처리 시간 상한을 지키기 위함).
+    """
     out_dir.mkdir(parents=True, exist_ok=True)
     cap, tmp = _open_video(video)
     try:
@@ -100,6 +108,9 @@ def extract_frames(video: Path, out_dir: Path, interval: float = 0.5, pick_sharp
         log.info("영상: %s (%.1f fps, %d frames, %.1f s)", video.name, fps, n_frames, duration)
         if duration and not (min_sec - 1 <= duration <= max_sec + 1):
             log.warning("영상 길이 %.1f초는 권장 범위(%.0f~%.0f초)를 벗어납니다.", duration, min_sec, max_sec)
+        if max_frames > 0 and duration > interval * max_frames:
+            interval = duration / max_frames
+            log.info("프레임 상한 %d장 → 간격 %.2f초로 넓힘", max_frames, interval)
 
         saved: list[Path] = []
         cur_bin, best, best_score = -1, None, -1.0
@@ -110,11 +121,17 @@ def extract_frames(video: Path, out_dir: Path, interval: float = 0.5, pick_sharp
                 _write_jpg(p, _resize_max(best, max_size))
                 saved.append(p)
 
+        # 선명도 후보: 구간당 최대 SHARP_CANDIDATES장만 디코딩·평가 (나머지는 grab으로 건너뜀).
+        # 60fps 영상에서 모든 프레임을 평가하면 입력 준비만 ~28초 → 후보 제한으로 ~9초.
+        stride = max(1, round(fps * interval / SHARP_CANDIDATES))
         idx = 0
+        bin_start = 0
         while True:
             t = idx / fps
             b = int(t / interval + 1e-9)
-            if not pick_sharpest and b == cur_bin:
+            if b != cur_bin:
+                bin_start = idx  # 새 구간의 첫 프레임은 항상 읽음
+            if b == cur_bin and (not pick_sharpest or (idx - bin_start) % stride):
                 if not cap.grab():
                     break
                 idx += 1

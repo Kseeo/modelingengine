@@ -14,9 +14,12 @@ QUALITY_PRESETS = {
     # 복원. MVS는 GS와 병렬 실행되고 GS가 병목이라 이 변경으로 전체 시간은 거의 늘지 않음.
     # feature_max_image_size/num 제한도 SfM 포인트 수를 절반 이하로 줄여(normal 3625 vs 2050) MVS
     # 전체 정밀도를 깎고 있었음 → video_pair_matching만 남기고 해제(해제해도 매칭은 여전히 pair 방식).
+    # 2026-11-17: GPU 기준 4분 이내 요구. densify_iters 3→2만 적용(view_stride는 그대로 1):
+    # 4개 영상(test08/test03/A5/20261013_1)에서 mvs_agree 0.90~0.98로 모두 fused 유지, 2.9~3.9분.
+    # refine_mesh=False: fused 실패 시 폴백 경로에 RefineMesh(~150s)가 붙어 4분을 넘기므로 끔.
     "turbo": dict(video_pair_matching=True,
-                  densify_resolution_level=1,
-                  refine_mesh=True, refine_max_face_area=4,
+                  densify_resolution_level=1, densify_iters=2,
+                  refine_mesh=False, refine_max_face_area=4,
                   texture_resolution_level=1, texture_max_faces=200_000,
                   texture_smoothness=1.0, crease_shading=True,
                   dense_method="fused"),
@@ -36,6 +39,7 @@ class PipelineConfig:
     video_min_sec: float = 30.0          # 권장 길이 (경고만)
     video_max_sec: float = 60.0
     max_image_size: int = 3200
+    max_frames: int = 120                # 영상 프레임 상한 (0 = 제한 없음). 넘치면 간격을 넓힘
 
     # ---- SfM (COLMAP) ----
     camera_model: str = "OPENCV"
@@ -57,11 +61,14 @@ class PipelineConfig:
     seg_masks: bool = True
     seg_model: str = "ZhengPeng7/BiRefNet"
     seg_size: int = 1024
+    seg_crop_pad: float = 0.0            # 2단계 분할: 1차 마스크 bbox를 이만큼 넓혀 잘라 다시 분할 (0 = 끔, 발이 작게 찍힌 영상용 0.15)
+    seg_crop_max_frac: float = 0.6       # bbox가 이미지의 이 비율 이상이면 2차 분할 생략
     seg_threshold: float = 0.3           # 깊이맵용 (넉넉하게)
     seg_dilate: float = 0.03             # 깊이맵용 팽창 (긴 변 대비)
     seg_vote_ratio: float = 0.8          # 마스크 안 비율이 이 미만인 정점 제거 (0.9부터 발 표면 손실)
     seg_vote_min_views: int = 5          # 이보다 적게 보인 정점은 유지
     seg_vote_margin: int = 4             # 투표 마스크 경계 허용 (px)
+    seg_reject_inconsistent: bool = True # 다중 뷰 hull과 어긋나는 마스크(빈 마스크·다른 물체) 제거
 
     # ---- Dense: 2DGS 마감 + MVS 곡률 합성 ----
     gpu_python: str = ""                 # 분할·2DGS용 (torch CUDA). 빈 값: PG_GPU_PYTHON 환경 변수

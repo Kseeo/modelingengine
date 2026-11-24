@@ -1,6 +1,7 @@
 """발 분할 마스크 (BiRefNet): SfM과 병렬 생성 → 왜곡 보정 → 깊이맵 마스크·메쉬 다중 뷰 투표."""
 from __future__ import annotations
 
+import json
 import logging
 import os
 import subprocess
@@ -13,12 +14,14 @@ import numpy as np
 import trimesh
 
 from .config import PipelineConfig
-from .sfm import read_camera_models, read_images
-from .tools import fresh_dir
+from .sfm import camera_focus, read_camera_models, read_images
+from .tools import disable_power_throttling, fresh_dir
 
 log = logging.getLogger(__name__)
 
 WORKER = Path(__file__).with_name("segment_worker.py")
+MASK_OFF_VIEW = 0.3   # 합의 hull 투영 중 마스크 밖 비율이 이보다 크면 오분할 뷰
+MASK_BAD_MAX = 0.4    # 오분할 뷰가 이 비율을 넘으면 마스크가 아니라 포즈·hull 문제로 보고 제거하지 않음
 
 
 def _read_mask(path: Path) -> np.ndarray | None:
@@ -43,16 +46,19 @@ class SegmentJob:
     def __init__(self, images_dir: Path, out_dir: Path, cfg: PipelineConfig, log_file: Path):
         self.out_dir = fresh_dir(out_dir)
         self.t0 = time.time()
+        self.stats = None
         python = gpu_python(cfg)
         self.log_fh = open(log_file, "w", encoding="utf-8")
         try:
             self.proc = subprocess.Popen(
-                [python, str(WORKER), str(images_dir), str(out_dir), cfg.seg_model, str(cfg.seg_size)],
+                [python, str(WORKER), str(images_dir), str(out_dir), cfg.seg_model, str(cfg.seg_size),
+                 str(cfg.seg_crop_pad), str(cfg.seg_crop_max_frac)],
                 stdout=self.log_fh, stderr=subprocess.STDOUT)
         except OSError as e:
             log.warning("분할 워커 실행 실패 (%s): %s", python, e)
             self.proc = None
         else:
+            disable_power_throttling(self.proc)
             log.info("발 분할 시작 (BiRefNet, 백그라운드): %s", python)
 
     def wait(self) -> Path | None:
@@ -66,6 +72,11 @@ class SegmentJob:
             log.warning("발 분할 실패 (종료 코드 %d) → 원형 마스크 사용. 로그: %s", code, self.log_fh.name)
             return None
         log.info("발 분할 완료 (총 %.1f초, SfM 이후 대기 %.1f초)", time.time() - self.t0, time.time() - t)
+        try:
+            self.stats = json.loads((self.out_dir / "seg_stats.json").read_text(encoding="utf-8"))
+            log.info("분할 통계: %s", self.stats)
+        except (OSError, ValueError):
+            self.stats = None
         return self.out_dir
 
     def cancel(self) -> None:
@@ -102,25 +113,36 @@ def undistort_masks(raw_dir: Path, model_dir: Path, dense_dir: Path, out_dir: Pa
     src_img = {n: c for n, _, _, c in read_images(model_dir / "images.bin")}
     dst_cams = read_camera_models(dense_dir / "sparse" / "cameras.bin")
     loose_dir, vote_dir = fresh_dir(out_dir / "loose"), fresh_dir(out_dir / "vote")
-    maps, ok, coverage = {}, 0, []
-    for name, _, _, cam_id in read_images(dense_dir / "sparse" / "images.bin"):
+    from concurrent.futures import ThreadPoolExecutor
+
+    entries = read_images(dense_dir / "sparse" / "images.bin")
+    maps = {}
+    for name, _, _, cam_id in entries:
+        key = (src_img.get(name), cam_id)
+        if key not in maps:
+            maps[key] = _undistort_map(src_cams[key[0]], dst_cams[cam_id]) if key[0] in src_cams else None
+
+    def one(entry) -> float | None:
+        name, _, _, cam_id = entry
         _, w, h, _ = dst_cams[cam_id]
         raw = _read_mask(raw_dir / f"{name}.png")
-        key = (src_img.get(name), cam_id)
-        if raw is not None and key not in maps:
-            maps[key] = _undistort_map(src_cams[key[0]], dst_cams[cam_id]) if key[0] in src_cams else None
-        if raw is None or maps[key] is None:
+        m = maps[(src_img.get(name), cam_id)]
+        if raw is None or m is None:
             # 마스크 없음: 깊이맵은 제한 없음, 투표에서는 제외
             _write_png(loose_dir / f"{Path(name).stem}.mask.png", np.full((int(h), int(w)), 255, np.uint8))
-            continue
-        prob = cv2.remap(raw, *maps[key], cv2.INTER_LINEAR, borderValue=0)
+            return None
+        prob = cv2.remap(raw, *m, cv2.INTER_LINEAR, borderValue=0)
         r = max(1, round(cfg.seg_dilate * max(w, h)))
-        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1))
-        loose = cv2.dilate((prob >= 255 * cfg.seg_threshold).astype(np.uint8) * 255, kernel)
+        # 반경 r 원형 팽창 = 거리 변환 ≤ r (큰 타원 커널 dilate보다 ~10배 빠름)
+        outside = np.where(prob >= 255 * cfg.seg_threshold, 0, 255).astype(np.uint8)
+        loose = (cv2.distanceTransform(outside, cv2.DIST_L2, cv2.DIST_MASK_PRECISE) <= r).astype(np.uint8) * 255
         _write_png(loose_dir / f"{Path(name).stem}.mask.png", loose)
         _write_png(vote_dir / f"{name}.png", (prob >= 128).astype(np.uint8) * 255)
-        coverage.append(loose.mean() / 255)
-        ok += 1
+        return loose.mean() / 255
+
+    with ThreadPoolExecutor(min(8, os.cpu_count() or 1)) as ex:
+        coverage = [c for c in ex.map(one, entries) if c is not None]
+    ok = len(coverage)
     if ok == 0:
         log.warning("분할 마스크를 왜곡 보정하지 못해 원형 마스크를 사용합니다.")
         return None
@@ -163,3 +185,159 @@ def carve_by_masks(src: Path, sparse_dir: Path, vote_dir: Path, cfg: PipelineCon
     mesh.remove_unreferenced_vertices()
     mesh.export(dst)
     return dst
+
+
+def silhouette_check(mesh_path: Path, sparse_dir: Path, vote_dir: Path, size: int = 320,
+                     samples: int = 300_000) -> dict | None:
+    """최종 메쉬 실루엣 vs 분할 마스크 (뷰별 IoU). 실패 원인 진단용.
+
+    - miss: 마스크 중 메쉬가 덮지 못한 비율 → 형상 누락(구멍·깎임) 또는 마스크가 다리까지 포함
+    - extra: 메쉬 실루엣 중 마스크 밖 비율 → 배경 덩어리, 부풀림 또는 마스크 누락
+    IoU가 특정 뷰에서만 낮으면 그 뷰의 포즈나 마스크 문제, 전체적으로 낮으면 형상 문제.
+    """
+    mesh = trimesh.load(mesh_path, process=False, force="mesh")
+    if len(mesh.faces) == 0:
+        return None
+    # 겹치는 삼각형을 fillPoly로 한 번에 그리면 짝홀 규칙으로 구멍이 나므로 표면 샘플 점을 찍는다
+    pts = np.vstack([mesh.vertices, trimesh.sample.sample_surface(mesh, samples)[0]])
+    cams = read_camera_models(sparse_dir / "cameras.bin")
+    kernel = np.ones((3, 3), np.uint8)
+    rows = []
+    for name, r, t, cam_id in read_images(sparse_dir / "images.bin"):
+        mask = _read_mask(vote_dir / f"{name}.png")
+        if mask is None:
+            continue
+        _, w, h, (fx, fy, cx, cy) = cams[cam_id]
+        s = size / max(w, h)
+        sw, sh = max(1, round(w * s)), max(1, round(h * s))
+        xc = pts @ r.T + t
+        front = xc[:, 2] > 1e-9
+        xc = xc[front]
+        u = np.floor((fx * xc[:, 0] / xc[:, 2] + cx) * s).astype(np.int64)
+        v = np.floor((fy * xc[:, 1] / xc[:, 2] + cy) * s).astype(np.int64)
+        ok = (u >= 0) & (u < sw) & (v >= 0) & (v < sh)
+        sil = np.zeros((sh, sw), np.uint8)
+        sil[v[ok], u[ok]] = 1
+        sil = cv2.morphologyEx(sil, cv2.MORPH_CLOSE, kernel).astype(bool)
+        m = cv2.resize(mask, (sw, sh), interpolation=cv2.INTER_AREA) >= 128
+        inter, union = (sil & m).sum(), (sil | m).sum()
+        if union == 0:
+            continue
+        rows.append((name, inter / union, (m & ~sil).sum() / max(m.sum(), 1),
+                     (sil & ~m).sum() / max(sil.sum(), 1)))
+    if not rows:
+        return None
+    iou = np.array([x[1] for x in rows])
+    worst = sorted(rows, key=lambda x: x[1])[:5]
+    return {
+        "views": len(rows),
+        "iou_median": round(float(np.median(iou)), 3),
+        "iou_p10": round(float(np.percentile(iou, 10)), 3),
+        "miss_median": round(float(np.median([x[2] for x in rows])), 3),
+        "extra_median": round(float(np.median([x[3] for x in rows])), 3),
+        "worst": [{"image": n, "iou": round(float(i), 3), "miss": round(float(a), 3), "extra": round(float(b), 3)}
+                  for n, i, a, b in worst],
+    }
+
+
+def reject_inconsistent_masks(loose_dir: Path, vote_dir: Path, sparse_dir: Path, cfg: PipelineConfig,
+                              res: int = 64, long_side: int = 160) -> dict | None:
+    """다중 뷰 합의로 잘못된 마스크(빈 마스크·다른 물체)를 찾아 제거한다.
+
+    투표식 visual hull을 만들고, hull 투영의 대부분이 마스크 밖인 뷰를 오분할로 본다.
+    제거한 뷰는 투표·2DGS·텍스처에서 빠지고(투표 마스크 삭제) 깊이맵은 제한 없이 계산된다.
+    오분할 뷰가 hull을 깎을 수 있으므로 제거 후 hull을 다시 만들어 한 번 더 판정한다.
+    """
+    from scipy import ndimage
+
+    focus = camera_focus(sparse_dir / "images.bin")
+    if focus is None:
+        return None
+    center, dist = focus
+    radius = cfg.crop_radius_factor * dist
+    cams = read_camera_models(sparse_dir / "cameras.bin")
+    views = []
+    for name, r, t, cam_id in read_images(sparse_dir / "images.bin"):
+        mask = _read_mask(vote_dir / f"{name}.png")
+        if mask is None:
+            continue
+        _, w, h, (fx, fy, cx, cy) = cams[cam_id]
+        s = long_side / max(w, h)
+        sw, sh = max(1, round(w * s)), max(1, round(h * s))
+        m = cv2.resize(mask, (sw, sh), interpolation=cv2.INTER_AREA) >= 128
+        k = np.array([[fx * s, 0, cx * s], [0, fy * s, cy * s], [0, 0, 1]])
+        views.append((name, m, cv2.dilate(m.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0, k, r, t))
+    if len(views) < 10:
+        return None
+
+    voxel = 2 * radius / res
+    ax = np.arange(res) * voxel - radius + voxel / 2
+    grid = np.stack(np.meshgrid(ax, ax, ax, indexing="ij"), -1).reshape(-1, 3)
+    grid = grid[np.linalg.norm(grid, axis=1) <= radius] + center
+    # 뷰별 투영 픽셀 (화면 밖 = -1)
+    proj = []
+    for _, m, _, k, r, t in views:
+        uvw = (grid @ r.T + t) @ k.T
+        z = uvw[:, 2]
+        with np.errstate(divide="ignore", invalid="ignore"):
+            u = np.floor(uvw[:, 0] / z)
+            v = np.floor(uvw[:, 1] / z)
+        h, w = m.shape
+        ok = (z > 1e-9) & (u >= 0) & (u < w) & (v >= 0) & (v < h)
+        proj.append(np.where(ok, v * w + u, -1).astype(np.int64))
+
+    def carve(active: np.ndarray) -> np.ndarray:
+        inside = np.zeros(len(grid), np.int32)
+        seen = np.zeros(len(grid), np.int32)
+        for i in np.flatnonzero(active):
+            p = proj[i]
+            vis = p >= 0
+            seen += vis
+            inside[vis] += views[i][2].ravel()[p[vis]]
+        occ = (seen >= cfg.seg_vote_min_views) & (inside >= cfg.seg_vote_ratio * seen)
+        if not occ.any():
+            return occ
+        # 가장 큰 연결 성분만 (흩어진 잡음 복셀 제외)
+        idx = np.round((grid - center + radius - voxel / 2) / voxel).astype(int)
+        vol = np.zeros((res,) * 3, bool)
+        vol[tuple(idx[occ].T)] = True
+        labels, n = ndimage.label(vol)
+        main = labels == (np.bincount(labels.ravel())[1:].argmax() + 1)
+        return main[tuple(idx.T)]
+
+    def off_ratio(occ: np.ndarray) -> np.ndarray:
+        out = np.zeros(len(views))
+        for i, (_, m, md, _, _, _) in enumerate(views):
+            p = proj[i][occ]
+            p = p[p >= 0]
+            if len(p) == 0:
+                continue
+            sil = np.zeros(m.size, bool)
+            sil[p] = True
+            out[i] = (sil & ~md.ravel()).sum() / sil.sum()
+        return out
+
+    occ = carve(np.ones(len(views), bool))
+    if not occ.any():
+        log.warning("마스크 합의 hull이 비어 오분할 검사를 건너뜁니다.")
+        return None
+    bad = off_ratio(occ) > MASK_OFF_VIEW
+    if bad.mean() > MASK_BAD_MAX:
+        log.warning("마스크 대부분(%.0f%%)이 hull과 어긋나 오분할 검사를 건너뜁니다 (포즈 문제 가능).",
+                    100 * bad.mean())
+        return {"checked": len(views), "rejected": 0, "skipped": True}
+    if bad.any():
+        # 오분할 뷰를 빼고 다시 만든 hull로 판정해 억울하게 걸린 뷰만 되살린다.
+        # 새로 걸러내지는 않는다: 뷰를 빼면 hull이 커져서(덜 깎임) 유일한 각도(발바닥 쪽)의
+        # 정상 마스크가 어긋나 보이기 때문.
+        occ2 = carve(~bad)
+        if occ2.any():
+            bad &= off_ratio(occ2) > MASK_OFF_VIEW
+    names = [views[i][0] for i in np.flatnonzero(bad)]
+    for name in names:
+        (vote_dir / f"{name}.png").unlink(missing_ok=True)
+        h, w = _read_mask(loose_dir / f"{Path(name).stem}.mask.png").shape
+        _write_png(loose_dir / f"{Path(name).stem}.mask.png", np.full((h, w), 255, np.uint8))
+    if names:
+        log.info("오분할 마스크 %d / %d장 제거 (다중 뷰 불일치): %s", len(names), len(views), names)
+    return {"checked": len(views), "rejected": len(names), "images": names}

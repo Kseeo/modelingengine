@@ -17,9 +17,9 @@ from .config import PipelineConfig
 from .export import export_models
 from .mvs import run_mvs
 from .fuse import GsJob, fuse
-from .segment import SegmentJob, undistort_masks
+from .segment import SegmentJob, reject_inconsistent_masks, silhouette_check, undistort_masks
 from .sfm import run_sfm
-from .tools import Laps, find_colmap, find_openmvs_dir, fresh_dir
+from .tools import Laps, disable_power_throttling, find_colmap, find_openmvs_dir, fresh_dir
 
 log = logging.getLogger(__name__)
 
@@ -58,6 +58,7 @@ def reconstruct(input_path: str | Path, output_dir: str | Path, name: str | None
     """
     cfg = config or PipelineConfig()
     t0 = time.time()
+    disable_power_throttling()  # 합성·구멍 메움 등 파이썬 계산도 E코어에 갇히지 않게
 
     def progress(stage: str) -> None:
         if on_progress is None:
@@ -84,7 +85,7 @@ def reconstruct(input_path: str | Path, output_dir: str | Path, name: str | None
     progress("input")
     if kind == "video":
         imgs = inputs.extract_frames(src, images_dir, cfg.frame_interval_sec, cfg.pick_sharpest,
-                                     cfg.max_image_size, cfg.video_min_sec, cfg.video_max_sec)
+                                     cfg.max_image_size, cfg.video_min_sec, cfg.video_max_sec, cfg.max_frames)
         same_size = True
     else:
         imgs, same_size = inputs.prepare_images(src, images_dir, cfg.max_image_size)
@@ -116,7 +117,13 @@ def reconstruct(input_path: str | Path, output_dir: str | Path, name: str | None
         except Exception as e:  # noqa: BLE001
             log.warning("색 보정 실패 → 원본 색 사용: %s", e)
         mvs_laps.lap("color_balance")
-    seg_dirs =undistort_masks(seg_raw, sfm.model_dir, sfm.dense_dir, work / "seg", cfg) if seg_raw else None
+    seg_dirs = undistort_masks(seg_raw, sfm.model_dir, sfm.dense_dir, work / "seg", cfg) if seg_raw else None
+    mask_check = None
+    if seg_dirs is not None and cfg.seg_reject_inconsistent:
+        try:
+            mask_check = reject_inconsistent_masks(*seg_dirs, sfm.dense_dir / "sparse", cfg)
+        except Exception as e:  # noqa: BLE001
+            log.warning("오분할 검사 실패 → 마스크 그대로 사용: %s", e)
     gs = None
     if cfg.dense_method == "fused":
         if seg_dirs is None:
@@ -152,6 +159,15 @@ def reconstruct(input_path: str | Path, output_dir: str | Path, name: str | None
         if gs:
             gs.cancel()
 
+    silhouette = None
+    if seg_dirs is not None:
+        try:
+            silhouette = silhouette_check(shape_path, sfm.dense_dir / "sparse", seg_dirs[1])
+            log.info("실루엣 검사 (메쉬 vs 마스크): %s", {k: v for k, v in (silhouette or {}).items() if k != "worst"})
+        except Exception as e:  # noqa: BLE001
+            log.warning("실루엣 검사 실패: %s", e)
+        mvs_laps.lap("silhouette_check")
+
     timings["mvs"] = round(time.time() - t0 - sum(timings.values()), 1)
     log.info("=== [4/4] 내보내기 ===")
     progress("export")
@@ -168,6 +184,9 @@ def reconstruct(input_path: str | Path, output_dir: str | Path, name: str | None
         "sparse_points": sfm.num_points,
         "up_aligned": sfm.aligned_up,
         "seg_masks": seg_raw is not None,
+        "seg_stats": seg.stats if seg else None,
+        "mask_check": mask_check,
+        "silhouette": silhouette,
         "color": color,
         "dense": fusion,
         "mesh": info,
