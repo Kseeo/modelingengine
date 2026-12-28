@@ -4,20 +4,14 @@ from __future__ import annotations
 from dataclasses import dataclass, field, asdict
 
 QUALITY_PRESETS = {
-    # 실측 결과 반영(2026-10-27): refine_mesh 켜면 mvs 시간 ~5배(15→76s) 대신 얼굴 수 +132%.
-    # dense_method=fused(2DGS)는 watertight 보장을 위해 켬 — TSDF 해상도는 기본값(256) 유지
-    # (384/512까지 올려봤지만 "이렇게까지 고밀도일 필요는 없다"는 판단으로 기본값으로 확정).
-    # mesh_hook(2DGS 합성)이 있을 때 refine_mesh는 mvs.py에서 자동으로 건너뜀(결과가 버려지므로).
-    # 사용자 확인 후 turbo 기본값으로 채택.
-    # 2026-11-03: mvs_view_stride=2/iters 축소는 MVS를 GS(학습 ~100s)보다 훨씬 거칠게 만들어
-    # mvs_agree가 0.7 임계값을 반반으로 넘나듦(fused 합성이 수시로 2DGS 단독 폴백) → 기본값(풀뷰·풀iters)으로
-    # 복원. MVS는 GS와 병렬 실행되고 GS가 병목이라 이 변경으로 전체 시간은 거의 늘지 않음.
-    # feature_max_image_size/num 제한도 SfM 포인트 수를 절반 이하로 줄여(normal 3625 vs 2050) MVS
-    # 전체 정밀도를 깎고 있었음 → video_pair_matching만 남기고 해제(해제해도 매칭은 여전히 pair 방식).
-    # 2026-11-17: GPU 기준 4분 이내 요구. densify_iters 3→2만 적용(view_stride는 그대로 1):
-    # 4개 영상(test08/test03/A5/20261013_1)에서 mvs_agree 0.90~0.98로 모두 fused 유지, 2.9~3.9분.
-    # refine_mesh=False: fused 실패 시 폴백 경로에 RefineMesh(~150s)가 붙어 4분을 넘기므로 끔.
-    "turbo": dict(video_pair_matching=True,
+    # turbo: 영상 하나당 3분 제한 (RTX 4070 + i7-13700F 실측 2.5~2.7분, 2026-12-28. COLMAP이 CPU로 돈 상태 기준).
+    # - max_frames 90, gs_iters 4000: 임계 경로인 깊이맵(~80초)과 2DGS(~85초)를 함께 줄임.
+    #   120장·6000회는 2.9~3.4분으로 제한을 넘는다.
+    # - densify_iters 2: 3보다 빠르다. mvs_view_stride·특징점 수는 줄이지 않는다
+    #   (형상 위치를 MVS가 정하므로 MVS가 거칠어지면 결과도 거칠어지고, SfM 점이 절반 이하로 떨어짐).
+    # - refine_mesh 끔: 합성이 성공하면 결과가 버려지고, 폴백 경로에서는 ~150초가 붙는다.
+    # - gs_tsdf_res는 기본 256 유지 (384/512는 시간 대비 이득이 없었음).
+    "turbo": dict(video_pair_matching=True, max_frames=90, gs_iters=4000,
                   densify_resolution_level=1, densify_iters=2,
                   refine_mesh=False, refine_max_face_area=4,
                   texture_resolution_level=1, texture_max_faces=200_000,
@@ -45,6 +39,8 @@ class PipelineConfig:
     camera_model: str = "OPENCV"
     single_camera: bool | None = None    # None: 해상도가 모두 같으면 True
     use_gpu: bool = True
+    feature_type: str = "sift"           # sift | aliked (ALIKED 특징점 + LightGlue 매칭: 무늬 없는 피부·적은 장수에 강함.
+                                         # 첫 실행 때 COLMAP이 ONNX 모델을 내려받음)
     feature_max_image_size: int = 0      # 0 = 원본
     feature_max_num: int = 0
     exhaustive_match_max: int = 200      # 초과 시 sequential 매칭
@@ -70,16 +66,14 @@ class PipelineConfig:
     seg_vote_margin: int = 4             # 투표 마스크 경계 허용 (px)
     seg_reject_inconsistent: bool = True # 다중 뷰 hull과 어긋나는 마스크(빈 마스크·다른 물체) 제거
 
-    # ---- Dense: 2DGS 마감 + MVS 곡률 합성 ----
+    # ---- Dense: MVS 깊이에 고정한 2DGS 표면 ----
     gpu_python: str = ""                 # 분할·2DGS용 (torch CUDA). 빈 값: PG_GPU_PYTHON 환경 변수
-    dense_method: str = "fused"          # fused | mvs (MVS 단독은 구멍 발생 → fused로 2DGS 마감 보정, 실패 시 자동 mvs 폴백)
+    dense_method: str = "fused"          # fused | mvs (fused: MVS 깊이에 고정한 2DGS 표면, 실패 시 자동 mvs 폴백)
     gs_iters: int = 6000
     gs_max_views: int = 60               # 학습 뷰 수 (메쉬 융합은 전체 사용)
     gs_image_size: int = 960             # 학습 해상도 (긴 변)
     gs_timeout_sec: float = 300.0
     gs_tsdf_res: int = 256               # TSDF 복셀 그리드 해상도 (클수록 2DGS 메쉬 밀도↑, O(res^3) 비용)
-    fuse_lambda: float = 30.0            # 클수록 MVS 곡률을 넓게 평활해 반영
-    fuse_support_tol: float = 0.01       # MVS 근거 거리 (대각 비율)
 
     # ---- MVS (OpenMVS) ----
     densify_resolution_level: int = 1    # 0=원본, 1=1/2, 2=1/4
@@ -93,7 +87,7 @@ class PipelineConfig:
     crop_radius_factor: float = 0.5      # 반경 = 카메라-대상 거리 × 값
     mvs_mask: bool = True
     keep_largest_component: bool = True
-    fill_holes: bool = True              # refine 이후 작은/중간 구멍을 biharmonic 패치로 메움 (2DGS 합성이 없을 때)
+    fill_holes: bool = True              # 2DGS 합성이 없을 때 MVS 메쉬의 구멍을 패치로 닫음 (surface.close_holes)
     refine_mesh: bool = True
     refine_resolution_level: int = 1
     refine_max_face_area: int = 16       # 투영 면적이 이보다 큰 면만 세분화 (작을수록 디테일 추가↑, OpenMVS 기본 32)

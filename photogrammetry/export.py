@@ -5,9 +5,12 @@ import logging
 from pathlib import Path
 
 import numpy as np
+import scipy.sparse as sp
 import trimesh
+from PIL import Image
 
 from .plyio import points_and_colors, read_vertex_ply
+from .surface import relax
 
 log = logging.getLogger(__name__)
 
@@ -15,6 +18,8 @@ log = logging.getLogger(__name__)
 _COLMAP_TO_ZUP = np.array([[1, 0, 0, 0], [0, 0, 1, 0], [0, -1, 0, 0], [0, 0, 0, 1]], dtype=float)
 # Z-up → Y-up (glTF)
 _ZUP_TO_YUP = np.array([[1, 0, 0, 0], [0, 0, 1, 0], [0, -1, 0, 0], [0, 0, 0, 1]], dtype=float)
+PALETTE_BLOCK = 8   # 팔레트 한 칸 크기 (px)
+PALETTE_STEP = 4    # 팔레트 색 양자화 간격 (0~255)
 
 
 def _to_single_mesh(scene: trimesh.Scene) -> trimesh.Trimesh:
@@ -61,6 +66,73 @@ def textured_surface_samples(scene: trimesh.Scene, n_samples: int) -> tuple[np.n
     return np.vstack(pts_all), np.vstack(rgb_all)
 
 
+def _face_graph_laplacian(vertices: np.ndarray, faces: np.ndarray) -> sp.csr_matrix:
+    """위치 기준 면 인접 그래프의 라플라시안 (UV 이음새로 갈라진 정점도 이어서 본다)."""
+    geom = trimesh.Trimesh(vertices, faces, process=False)
+    geom.merge_vertices()
+    e = geom.face_adjacency
+    n = len(faces)
+    a = sp.coo_matrix((np.ones(2 * len(e)), (np.r_[e[:, 0], e[:, 1]], np.r_[e[:, 1], e[:, 0]])), shape=(n, n)).tocsr()
+    return (sp.diags(np.asarray(a.sum(1)).ravel()) - a).tocsr()
+
+
+def paint_unseen_faces(mesh: trimesh.Trimesh) -> tuple[trimesh.Trimesh, float]:
+    """어느 뷰에도 안 보여 텍스처가 없는 면을 주변 면 색으로 칠한 메쉬와 그런 면의 비율.
+
+    OpenMVS는 뷰 없는 면 전부를 빈 색(주황) 한 점에 매핑한다(세 UV가 같은 면). 그 면들의 색을
+    보이는 면에서 면 그래프로 확산시키고, 텍스처 아래에 덧붙인 팔레트 블록을 가리키게 한다.
+    """
+    uv = getattr(mesh.visual, "uv", None)
+    mat = getattr(mesh.visual, "material", None)
+    attr = next((k for k in ("image", "baseColorTexture") if getattr(mat, k, None) is not None), None)
+    if uv is None or attr is None:
+        return mesh, 0.0
+    faces = np.asarray(mesh.faces)
+    fuv = np.asarray(uv, float)[faces]
+    unseen = (fuv[:, 0] == fuv[:, 1]).all(1) & (fuv[:, 0] == fuv[:, 2]).all(1)
+    if not unseen.any() or unseen.all():
+        return mesh, float(unseen.mean())
+    img = np.asarray(getattr(mat, attr).convert("RGB"))
+    h, w = img.shape[:2]
+    c = fuv.mean(1)
+    rgb = img[np.clip(np.round((1 - c[:, 1] % 1.0) * (h - 1)), 0, h - 1).astype(int),
+              np.clip(np.round((c[:, 0] % 1.0) * (w - 1)), 0, w - 1).astype(int)].astype(float)
+    rgb[unseen] = np.median(rgb[~unseen], axis=0)  # 보이는 면과 이어지지 않은 조각의 기본값
+    rgb = relax(_face_graph_laplacian(mesh.vertices, faces), rgb, unseen, stiffness=0.0)
+
+    # 팔레트: 색을 양자화해 밝기순 8×8 블록으로 (JPEG 블록·밉맵에서 이웃 블록과 섞여도 비슷한 색)
+    quant = (np.clip(rgb[unseen], 0, 255) / PALETTE_STEP).round().astype(np.int64)
+    colors, index = np.unique(quant, axis=0, return_inverse=True)
+    index = index.ravel()
+    order = np.argsort(colors @ np.array([0.299, 0.587, 0.114]))
+    rank = np.empty(len(order), np.int64)
+    rank[order] = np.arange(len(order))
+    per_row = w // PALETTE_BLOCK
+    rows = -(-len(colors) // per_row)
+    cells = np.full((rows * per_row, 3), colors[order[-1]] * PALETTE_STEP, float)
+    cells[:len(colors)] = colors[order] * PALETTE_STEP
+    palette = np.clip(cells, 0, 255).astype(np.uint8).reshape(rows, per_row, 3)
+    palette = palette.repeat(PALETTE_BLOCK, 0).repeat(PALETTE_BLOCK, 1)
+    palette = np.pad(palette, ((0, 0), (0, w - palette.shape[1]), (0, 0)), mode="edge")
+    new_h = h + palette.shape[0]
+
+    # 기존 UV는 늘어난 높이에 맞춰 위로 밀고, 안 보이는 면은 (정점, 팔레트 칸)별 새 정점으로 분리
+    cell = rank[index]
+    key, corner = np.unique(np.column_stack([faces[unseen].ravel(), cell.repeat(3)]), axis=0, return_inverse=True)
+    new_uv = np.column_stack([(key[:, 1] % per_row + 0.5) * PALETTE_BLOCK / w,
+                              1 - (h + (key[:, 1] // per_row + 0.5) * PALETTE_BLOCK) / new_h])
+    old_uv = np.column_stack([uv[:, 0], (np.asarray(uv[:, 1], float) * h + (new_h - h)) / new_h])
+    faces = faces.copy()
+    faces[unseen] = len(mesh.vertices) + corner.reshape(-1, 3)
+    material = mat.copy()
+    setattr(material, attr, Image.fromarray(np.vstack([img, palette])))
+    out = trimesh.Trimesh(np.vstack([mesh.vertices, np.asarray(mesh.vertices)[key[:, 0]]]), faces, process=False,
+                          visual=trimesh.visual.TextureVisuals(uv=np.vstack([old_uv, new_uv]), material=material))
+    out.remove_unreferenced_vertices()
+    log.info("뷰 없는 면 %d개(%.1f%%)를 주변 색으로 칠함 (팔레트 %d색)", unseen.sum(), 100 * unseen.mean(), len(colors))
+    return out, float(unseen.mean())
+
+
 def _ply_vertex_colors(mesh: trimesh.Trimesh, visual: trimesh.Scene, color_source: Path | None,
                        xf: np.ndarray) -> np.ndarray | None:
     """텍스처 샘플 → 조밀 점군 순으로 정점 색 결정. 둘 다 없으면 None."""
@@ -85,6 +157,10 @@ def export_models(mesh_path: Path, out_dir: Path, name: str, formats: list[str],
     visual = trimesh.load(mesh_path, force="scene")
     if not visual.geometry:
         raise ValueError(f"빈 메쉬입니다: {mesh_path}")
+    unseen = 0.0
+    for key, geom in list(visual.geometry.items()):
+        visual.geometry[key], ratio = paint_unseen_faces(geom)
+        unseen = max(unseen, ratio)
     shape = trimesh.load(shape_path, force="scene") if shape_path and shape_path != mesh_path else visual
 
     xf = _COLMAP_TO_ZUP.copy()
@@ -106,6 +182,7 @@ def export_models(mesh_path: Path, out_dir: Path, name: str, formats: list[str],
         "faces": int(len(merged.faces)),
         "extents_zup": [float(v) for v in (hi - lo)],
         "watertight": bool(merged.is_watertight),
+        "texture_unseen": round(unseen, 3),  # 어느 뷰에도 안 보여 주변 색으로 칠한 면 비율
         "files": {},
     }
     out_dir.mkdir(parents=True, exist_ok=True)

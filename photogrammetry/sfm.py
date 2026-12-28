@@ -222,6 +222,9 @@ def run_sfm(colmap: Path, images_dir: Path, work: Path, cfg: PipelineConfig,
     num_input = sum(1 for _ in images_dir.iterdir())
     gpu = "1" if cfg.use_gpu else "0"
     used_pairs = ordered and cfg.video_pair_matching
+    aliked = cfg.feature_type == "aliked"
+    feat_args = ["--FeatureExtraction.type", "ALIKED_N16ROT"] if aliked else []
+    match_args = ["--FeatureMatching.type", "ALIKED_LIGHTGLUE"] if aliked else []
 
     def colmap_run(*args):
         run([colmap, *args], cwd=work, log_file=logf, env_path=bin_dir)
@@ -231,13 +234,13 @@ def run_sfm(colmap: Path, images_dir: Path, work: Path, cfg: PipelineConfig,
                    "--database_path", db, "--image_path", images_dir,
                    "--ImageReader.camera_model", cfg.camera_model,
                    "--ImageReader.single_camera", "1" if single_camera else "0",
-                   "--FeatureExtraction.use_gpu", use_gpu,
+                   "--FeatureExtraction.use_gpu", use_gpu, *feat_args,
                    *(["--FeatureExtraction.max_image_size", str(cfg.feature_max_image_size)]
                      if cfg.feature_max_image_size > 0 else []),
-                   *(["--SiftExtraction.max_num_features", str(cfg.feature_max_num)]
+                   *([f"--{'Aliked' if aliked else 'Sift'}Extraction.max_num_features", str(cfg.feature_max_num)]
                      if cfg.feature_max_num > 0 else []))
 
-    log.info("[SfM 1/5] 특징점 추출 (SIFT, %s)", "GPU" if gpu == "1" else "CPU")
+    log.info("[SfM 1/5] 특징점 추출 (%s, %s)", "ALIKED" if aliked else "SIFT", "GPU" if gpu == "1" else "CPU")
     try:
         extract(gpu)
     except ToolError as e:
@@ -258,13 +261,13 @@ def run_sfm(colmap: Path, images_dir: Path, work: Path, cfg: PipelineConfig,
         log.info("[SfM 2/5] 특징점 매칭 (영상 쌍 %d개 = 전체의 %.0f%%, %d장)",
                  len(pairs), 100 * len(pairs) / max(1, num_input * (num_input - 1) // 2), num_input)
         colmap_run("matches_importer", "--database_path", db, "--match_list_path", pair_file,
-                   "--match_type", "pairs", "--FeatureMatching.use_gpu", gpu)
+                   "--match_type", "pairs", "--FeatureMatching.use_gpu", gpu, *match_args)
     elif num_input <= cfg.exhaustive_match_max:
         log.info("[SfM 2/5] 특징점 매칭 (exhaustive, %d장)", num_input)
-        colmap_run("exhaustive_matcher", "--database_path", db, "--FeatureMatching.use_gpu", gpu)
+        colmap_run("exhaustive_matcher", "--database_path", db, "--FeatureMatching.use_gpu", gpu, *match_args)
     else:
         log.info("[SfM 2/5] 특징점 매칭 (sequential, %d장)", num_input)
-        colmap_run("sequential_matcher", "--database_path", db, "--FeatureMatching.use_gpu", gpu,
+        colmap_run("sequential_matcher", "--database_path", db, "--FeatureMatching.use_gpu", gpu, *match_args,
                    "--SequentialMatching.overlap", str(cfg.sequential_overlap))
     laps.lap("match")
 
@@ -317,7 +320,7 @@ def run_sfm(colmap: Path, images_dir: Path, work: Path, cfg: PipelineConfig,
     if used_pairs and n_reg < 0.9 * num_input:
         # 끊긴 구간 연결: 남은 쌍 추가 매칭 후 재복원, 더 많이 등록된 쪽 사용
         log.warning("영상 쌍 매칭으로 %d / %d장만 등록 → 나머지 쌍을 추가 매칭 후 재복원", n_reg, num_input)
-        colmap_run("exhaustive_matcher", "--database_path", db, "--FeatureMatching.use_gpu", gpu)
+        colmap_run("exhaustive_matcher", "--database_path", db, "--FeatureMatching.use_gpu", gpu, *match_args)
         laps.lap("match_full")
         model2, n2 = map_sparse("sparse_full")
         laps.lap("map_full")

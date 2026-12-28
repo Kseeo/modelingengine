@@ -73,7 +73,6 @@ MVS만으로는 텍스처가 없는 피부에서 구멍·잡음이 생기고, 2D
 | `dense_method` | `fused` | `mvs`로 2DGS 끔 |
 | `gs_iters` / `gs_max_views` / `gs_image_size` | 6000 / 60 / 960 | 2DGS 학습 |
 | `gs_timeout_sec` | 300 | 초과 시 MVS 폴백 |
-| `fuse_lambda` / `fuse_support_tol` | 30 / 0.01 | 곡률 반영 평활도 / MVS 근거 거리 |
 
 ## 성능 (turbo, i7-13700F + RTX 4070, 영상 5개)
 

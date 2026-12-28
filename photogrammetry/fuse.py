@@ -1,7 +1,8 @@
-"""2DGS 마감 + MVS 큰 곡률 합성.
+"""2DGS 워커 실행 + 마감.
 
-2DGS 워커를 MVS와 병렬 실행 → MVS 메쉬 기준 노멀 오프셋을 저주파 보간해 2DGS 정점 이동
-→ MVS 근거 없는 영역(hull 덩어리)은 주변 곡면으로 biharmonic 재보간.
+2DGS 워커를 MVS와 병렬로 학습시키고, MVS 메쉬가 나오면 워커에 알려 2DGS 깊이를 MVS에 고정한
+메쉬를 받는다 (gs/mesh.py). 여기서는 그 열린 메쉬의 구멍을 원판 패치로 닫고 평활한다.
+찍히지 않은 영역을 visual hull로 채우지 않으므로 부풀지 않고 평평하게 닫힌다.
 """
 from __future__ import annotations
 
@@ -12,26 +13,18 @@ import subprocess
 import time
 from pathlib import Path
 
-import numpy as np
-import scipy.sparse as sp
 import trimesh
-from scipy.sparse.linalg import cg, splu
-from scipy.spatial import cKDTree
 
 from .config import PipelineConfig
 from .segment import gpu_python
 from .sfm import camera_focus
+from .surface import close_holes
 from .tools import PROJECT_ROOT, disable_power_throttling, fresh_dir
 
 log = logging.getLogger(__name__)
 
-FUSE_SCREEN = 0.05  # 근거 없는 정점 오프셋 감쇠 가중치
-MVS_NEAR = 0.03     # 2DGS에서 이 거리(대각 비율) 안의 MVS 점만 근거로 사용
-MVS_MIN_AGREE = 0.7 # MVS 점 중 근거 비율이 이 미만이면 MVS 불신 → 2DGS 단독
-MIN_REFILL_SUPPORT = 0.2  # 2DGS 정점 중 MVS 근거 비율이 이 미만이면 덩어리 판별 불가 → 재보간 생략
-                          # (MVS가 표면 일부만 덮으면 근거 없는 영역 대부분이 재보간돼 2DGS 형상이 사라짐)
-
-
+FINISH_SMOOTH = 30  # 마감 Taubin 평활 횟수 (수축 없이 MVS 잔 요철 완화)
+MVS_SIGNAL = "mvs_mesh.txt"  # 워커(gs/__main__.py)와 약속한 파일명
 
 class GsJob:
     """2DGS 워커 프로세스 (MVS와 병렬)."""
@@ -67,6 +60,12 @@ class GsJob:
             log.warning("2DGS 워커 실행 실패: %s", e)
             self.log_fh.close()
 
+    def provide_mvs(self, mesh: Path | None) -> None:
+        """워커에 MVS 메쉬 경로를 알린다 (None = MVS 없음). 워커는 이 신호를 받은 뒤 메쉬를 추출한다."""
+        tmp = self.out / (MVS_SIGNAL + ".tmp")
+        tmp.write_text(str(mesh) if mesh else "", encoding="utf-8")
+        os.replace(tmp, self.out / MVS_SIGNAL)  # 워커가 쓰다 만 파일을 읽지 않도록 원자적 교체
+
     def wait(self) -> dict | None:
         """result.json 내용. 실패·시간 초과 시 None."""
         if self.proc is None:
@@ -98,113 +97,14 @@ class GsJob:
             self.proc.kill()
 
 
-def _adjacency(mesh: trimesh.Trimesh) -> tuple[sp.csr_matrix, sp.csr_matrix]:
-    """(인접 행렬, 균등 라플라시안)."""
-    e = mesh.edges_unique
-    n = len(mesh.vertices)
-    a = sp.coo_matrix((np.ones(2 * len(e)), (np.r_[e[:, 0], e[:, 1]], np.r_[e[:, 1], e[:, 0]])),
-                      shape=(n, n)).tocsr()
-    return a, sp.diags(np.asarray(a.sum(1)).ravel()) - a
-
-
-def _largest_component(mesh: trimesh.Trimesh) -> trimesh.Trimesh:
-    labels = trimesh.graph.connected_component_labels(mesh.face_adjacency, node_count=len(mesh.faces))
-    keep = labels == np.bincount(labels).argmax()
-    mesh.update_faces(keep)
-    mesh.remove_unreferenced_vertices()
-    return mesh
-
-
-def _drop_spikes(mesh: trimesh.Trimesh, k: float = 6.0) -> trimesh.Trimesh:
-    """중앙값 k배 넘는 긴 엣지를 가진 면 제거 → 최대 성분 (재보간으로 늘어난 가시 정리)."""
-    el = mesh.edges_unique_length
-    bad = (el > k * np.median(el))[mesh.faces_unique_edges].any(1)
-    if bad.any():
-        mesh.update_faces(~bad)
-        mesh.remove_unreferenced_vertices()
-    return _largest_component(mesh)
-
-
-def _finish(mesh: trimesh.Trimesh) -> trimesh.Trimesh:
-    """가시 제거로 생긴 구멍·잘린 단면을 메워 닫힌 메쉬로 (STL 출력용)."""
-    from .hole_fill import fill_holes  # hole_fill이 이 모듈을 import하므로 지연 import
-
-    mesh = _drop_spikes(mesh)
-    if mesh.is_watertight:
-        return mesh
-    try:
-        return fill_holes(mesh)
-    except Exception as e:  # noqa: BLE001
-        log.warning("합성 메쉬 구멍 메움 실패 → 열린 메쉬 사용: %s", e)
-        return mesh
-
-
-def fuse(gs_mesh: Path, mvs_mesh: Path, dst: Path, cfg: PipelineConfig,
-         hull: Path | None = None, hull_voxel: float = 0.0) -> tuple[Path, dict]:
-    """2DGS 메쉬를 MVS 큰 곡률로 보정 + MVS 근거 없이 hull 표면에 붙은 영역(덩어리) 재보간."""
+def fuse(gs_mesh: Path, dst: Path) -> tuple[Path, dict]:
+    """MVS에 고정된 2DGS 관측 표면(열린 메쉬)의 구멍을 닫고 평활한다."""
     t0 = time.time()
-    g = _largest_component(trimesh.load(gs_mesh, process=False, force="mesh"))  # 떨어진 조각 → 가시 방지
-    m = trimesh.load(mvs_mesh, process=False, force="mesh")
-    diag = float(np.linalg.norm(g.extents))
-    q, fid = trimesh.sample.sample_surface(m, 600_000)
-    qn = m.face_normals[fid]
-    gs_pts, _ = trimesh.sample.sample_surface_even(g, 100_000, seed=0)
-    near = cKDTree(gs_pts).query(q, workers=-1)[0] < MVS_NEAR * diag
-    mvs_agree = float(near.mean())
-    if mvs_agree < MVS_MIN_AGREE:
-        log.warning("MVS가 2DGS와 크게 어긋남 (일치 %.0f%%) → 2DGS 단독 사용", 100 * mvs_agree)
-        g = _finish(g)
-        g.export(dst)
-        return dst, {"sec": round(time.time() - t0, 1), "mvs_agree": round(mvs_agree, 3), "skipped": "mvs_disagree",
-                     "faces": int(len(g.faces)), "watertight": bool(g.is_watertight)}
-    q, qn = q[near], qn[near]  # 멀리 떨어진 MVS 판 조각 제외
-    tree = cKDTree(q)
-    a, lap = _adjacency(g)
-    n_v = len(g.vertices)
-
-    # 1) 저주파 오프셋: 평활 노멀 방향으로 MVS까지 부호 거리 → (W + λL) f = W·off
-    smooth = g.copy()
-    trimesh.smoothing.filter_taubin(smooth, iterations=30)
-    nrm = np.asarray(smooth.vertex_normals, float)
-    v = np.asarray(g.vertices, float)
-    d, i = tree.query(v, workers=-1)
-    off = ((q[i] - v) * nrm).sum(1)
-    agree = np.abs((qn[i] * nrm).sum(1)) > 0.5
-    valid = (d < MVS_NEAR * diag) & agree
-    # 근거 없는 정점은 이동량 0으로 감쇠 (MVS 없는 막이 벌어지는 것 방지)
-    f, _ = cg(sp.diags(valid + FUSE_SCREEN * ~valid) + cfg.fuse_lambda * lap + 1e-6 * sp.eye(n_v),
-              valid * off, maxiter=3000, rtol=1e-6)
-    out = trimesh.Trimesh(v + f[:, None] * nrm, g.faces, process=False)
-    trimesh.smoothing.filter_taubin(out, iterations=10)
-
-    # 2) MVS 근거 없고 hull 표면에 붙은 정점(학습이 못 움직인 덩어리) → biharmonic 재보간
-    #    hull 안쪽으로 들어간 2DGS 형상(발가락, 오목한 아치)은 유지
-    x = np.asarray(out.vertices, float)
-    d, _ = tree.query(x, workers=-1)
-    sup = d < cfg.fuse_support_tol * diag
-    on_hull = np.ones(len(x), bool)
-    if hull is not None and Path(hull).is_file() and hull_voxel > 0:
-        hp, _ = trimesh.sample.sample_surface(trimesh.load(hull, process=False, force="mesh"), 400_000)
-        on_hull = cKDTree(hp).query(v, workers=-1)[0] < 2 * hull_voxel  # 보정 전 2DGS 위치 기준
-    free = ~sup & on_hull
-    if sup.mean() < MIN_REFILL_SUPPORT:
-        log.warning("MVS 근거가 2DGS 표면의 %.0f%%뿐이라 덩어리 재보간을 생략합니다 (2DGS 형상 유지).",
-                    100 * sup.mean())
-        free[:] = False
-    for _ in range(2):  # 경계 2링 확장 → 이음새 완화
-        free = free | ((a @ free.astype(float)) > 0)
-    if free.any() and (~free).any():
-        bi = (lap @ lap).tocsr()
-        fi, bo = np.nonzero(free)[0], np.nonzero(~free)[0]
-        x[fi] = splu(bi[fi][:, fi].tocsc()).solve(-(bi[fi][:, bo] @ x[bo]))
-        out = trimesh.Trimesh(x, g.faces, process=False)
-        trimesh.smoothing.filter_taubin(out, iterations=5)
-    out = _finish(out)
+    out, patch = close_holes(trimesh.load(gs_mesh, process=False, force="mesh"))
+    trimesh.smoothing.filter_taubin(out, iterations=FINISH_SMOOTH)
     out.export(dst)
-    stats = {"sec": round(time.time() - t0, 1), "mvs_agree": round(mvs_agree, 3), "mvs_supported": round(float(sup.mean()), 3),
-             "on_hull": round(float(on_hull.mean()), 3),
-             "refilled": round(float(free.mean()), 3), "faces": int(len(out.faces)),
-             "watertight": bool(out.is_watertight)}
-    log.info("합성: MVS 근거 %.0f%%, 재보간 %.0f%% (%d faces, %.1fs)", 100 * stats["mvs_supported"],
-             100 * stats["refilled"], stats["faces"], stats["sec"])
+    stats = {"observed": round(float(1 - patch.mean()), 3), "faces": int(len(out.faces)),
+             "watertight": bool(out.is_watertight), "sec": round(time.time() - t0, 1)}
+    log.info("합성: 관측 표면 %.0f%%, 구멍 패치 %.0f%% (%d faces, %.1fs)", 100 * stats["observed"],
+             100 * (1 - stats["observed"]), stats["faces"], stats["sec"])
     return dst, stats

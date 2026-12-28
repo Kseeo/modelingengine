@@ -15,7 +15,7 @@ from . import inputs
 from .color import balance_colors
 from .config import PipelineConfig
 from .export import export_models
-from .mvs import run_mvs
+from .mvs import Mvs
 from .fuse import GsJob, fuse
 from .segment import SegmentJob, reject_inconsistent_masks, silhouette_check, undistort_masks
 from .sfm import run_sfm
@@ -46,6 +46,31 @@ def _workspace(output_dir: Path, name: str) -> Path:
 
 
 _STAGES = ("input", "sfm", "mvs", "export")
+
+
+def _finish_shape(mvs: Mvs, raw: Path, gs: GsJob | None) -> tuple[Path, dict]:
+    """열린 MVS 메쉬 → 닫힌 형상 메쉬와 report용 정보. 2DGS 합성, 안 되면 MVS 정밀화 + 구멍 닫기."""
+    info = {"method": "mvs"}
+    if gs is not None:
+        t = time.time()
+        gs.provide_mvs(raw)
+        res = gs.wait()
+        info["gs_wait_sec"] = round(time.time() - t, 1)  # MVS 이후 2DGS 대기 (임계 경로 판단용)
+        if gs.hull_check:
+            info["hull_check"] = gs.hull_check
+        if res is not None:
+            try:
+                fused, stats = fuse(Path(res["shape"]), mvs.dir / "scene_mesh_fused.ply")
+            except Exception as e:  # noqa: BLE001
+                log.warning("합성 실패 → MVS 메쉬 사용: %s", e)
+            else:
+                info.update(method="fused", gs_sec=res.get("total_sec"), gs_timings=res.get("timings_sec"),
+                            mvs_override=res.get("mvs_override"), **stats)
+                mvs.laps.lap("fuse")
+                log.info("메쉬 정밀화 건너뜀 (2DGS 합성이 지오메트리를 대체함)")
+                return fused, info
+        log.info("2DGS 합성 결과 없음 → MVS 메쉬를 정밀화하고 구멍을 닫아 사용")
+    return mvs.refine(raw), info
 
 
 def reconstruct(input_path: str | Path, output_dir: str | Path, name: str | None = None,
@@ -131,33 +156,16 @@ def reconstruct(input_path: str | Path, output_dir: str | Path, name: str | None
         else:
             gs = GsJob(sfm.dense_dir, seg_dirs[1], work, cfg)
     mvs_laps.lap("seg_undistort")
-    fusion = {"method": "mvs"}
-
-    def fuse_hook(mvs_mesh: Path) -> Path:
-        t = time.time()
-        res = gs.wait()
-        fusion["gs_wait_sec"] = round(time.time() - t, 1)  # MVS 이후 2DGS 대기 (임계 경로 판단용)
-        if gs.hull_check:
-            fusion["hull_check"] = gs.hull_check
-        if res is None:
-            return mvs_mesh
-        try:
-            fused, stats = fuse(Path(res["shape"]), mvs_mesh, work / "mvs" / "scene_mesh_fused.ply", cfg,
-                                Path(res["hull"]) if res.get("hull") else None, res.get("hull_voxel", 0.0))
-        except Exception as e:  # noqa: BLE001
-            log.warning("합성 실패 → MVS 메쉬 사용: %s", e)
-            return mvs_mesh
-        fusion.update(method="fused", gs_sec=res.get("total_sec"), gs_timings=res.get("timings_sec"), **stats)
-        return fused
 
     log.info("=== [3/4] Dense: MVS%s + 메쉬 + 텍스처 ===", " ∥ 2DGS 합성" if gs else "")
     progress("mvs")
+    mvs = Mvs(openmvs, sfm.dense_dir, work, cfg, sfm.depth_dir, seg_dirs, mvs_laps)
     try:
-        mesh_path, shape_path = run_mvs(openmvs, sfm.dense_dir, work, cfg, sfm.depth_dir, seg_dirs,
-                                        fuse_hook if gs else None, laps=mvs_laps)
+        shape_path, fusion = _finish_shape(mvs, mvs.mesh(), gs)
     finally:
         if gs:
             gs.cancel()
+    mesh_path = mvs.texture(shape_path) if cfg.texture else shape_path
 
     silhouette = None
     if seg_dirs is not None:
@@ -172,7 +180,7 @@ def reconstruct(input_path: str | Path, output_dir: str | Path, name: str | None
     log.info("=== [4/4] 내보내기 ===")
     progress("export")
     info = export_models(mesh_path, output_dir, name, cfg.formats, cfg.scale, cfg.place_on_ground,
-                         shape_path=shape_path, color_source=work / "mvs" / "scene_dense.ply")
+                         shape_path=shape_path, color_source=mvs.dir / "scene_dense.ply")
 
     timings["export"] = round(time.time() - t0 - sum(timings.values()), 1)
     report = {

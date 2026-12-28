@@ -4,8 +4,11 @@
 SfM(COLMAP), MVS(OpenMVS), 2DGS(gsplat) 세 가지를 조합합니다.
 
 - MVS: 사진에서 직접 삼각측량하므로 아치·발등 같은 큰 곡률이 실제에 가깝지만, 텍스처 없는 피부에서 구멍이 생깁니다.
-- 2DGS: 매끈하고 닫힌 표면을 만들지만 큰 형상이 실루엣(visual hull)에 끌려갑니다.
-- 합성(fused): 2DGS 메쉬를 바탕으로 MVS의 큰 곡률을 반영하고, 남은 구멍을 메워 닫힌 메쉬로 내보냅니다.
+- 2DGS: 매끈한 표면을 만들지만 적게 찍힌 부위(뒤꿈치·발목)는 실루엣(visual hull) 위치에 머물러 부풉니다.
+- 합성(fused): 형상의 위치는 MVS가 정합니다. 뷰마다 2DGS 깊이를 MVS 깊이와 비교해 어긋난 곳은 MVS로 바꾸고, MVS가 비어 있는 곳만 2DGS로 채운 뒤, 남은 구멍을 패치로 닫아 내보냅니다.
+
+원칙은 "근거 없는 표면을 지어내지 않는다"입니다. 어느 뷰에도 찍히지 않은 영역은 visual hull로 채우지 않고
+(찍히지 않은 쪽이 풍선처럼 부푸는 원인) 주변 표면 사이에 평평한 막으로 닫으며, 색은 주변 색을 확산시켜 칠합니다.
 
 ## 처리 흐름
 
@@ -21,14 +24,14 @@ SfM(COLMAP), MVS(OpenMVS), 2DGS(gsplat) 세 가지를 조합합니다.
 ├─ [마스크 검사] 마스크 투표 hull과 어긋나는 마스크(빈 마스크·다른 물체·발 일부만) 제거
  │
  ├─ [Dense]  OpenMVS(CPU): 깊이맵 → 점군 → 메쉬 → 마스크 투표로 배경 제거
- │       ∥  2DGS(GPU 워커): visual hull 초기화 → 학습 → TSDF 메쉬
+ │       ∥  2DGS(GPU 워커): visual hull 초기화 → 학습 → (MVS 메쉬 대기) → 깊이를 MVS에 고정 → TSDF 메쉬(열린 메쉬)
  │
- ├─ [합성]   2DGS 메쉬에 MVS 곡률 반영 → MVS 근거 없는 hull 덩어리 재보간 → 구멍 메움(watertight)
- │          2DGS가 없거나 실패하면: MVS 메쉬 정밀화(RefineMesh) → 구멍 메움
+ ├─ [합성]   MVS에 고정된 2DGS 메쉬의 구멍을 패치로 닫고 평활 (watertight)
+ │          2DGS가 없거나 실패하면: MVS 메쉬 정밀화(RefineMesh) → 같은 방식으로 구멍 닫기
  │
- ├─ [텍스처] OpenMVS TextureMesh → 빈 영역 인페인팅
+ ├─ [텍스처] OpenMVS TextureMesh
  │
- └─ [내보내기] GLB(텍스처, Y-up) / STL·PLY(형상, Z-up, 바닥 z=0)
+ └─ [내보내기] 뷰 없는 면을 주변 색으로 칠함 → GLB(텍스처, Y-up) / STL·PLY(형상, Z-up, 바닥 z=0)
 ```
 
 ### 자동 폴백
@@ -37,9 +40,8 @@ SfM(COLMAP), MVS(OpenMVS), 2DGS(gsplat) 세 가지를 조합합니다.
 |---|---|
 | 분할 마스크 실패 | 카메라 초점 기준 원형 마스크 사용, 2DGS 생략 |
 | 일부 프레임만 오분할 (hull 투영의 30% 이상이 마스크 밖) | 그 프레임의 마스크만 버림: 투표·2DGS·텍스처에서 제외, 깊이맵은 제한 없이 계산 |
-| 2DGS 실패, `gs_timeout_sec`(300초) 초과, hull-마스크 불일치 | MVS 메쉬를 정밀화·구멍 메움해 사용 |
-| MVS가 2DGS와 크게 어긋남 (`mvs_agree` < 0.7) | 2DGS 단독 사용 |
-| MVS 근거가 2DGS 표면의 20% 미만 | 덩어리 재보간 생략 (2DGS 형상 유지) |
+| 2DGS 실패, `gs_timeout_sec`(300초) 초과, hull-마스크 불일치(뷰의 30% 초과) | MVS 메쉬를 정밀화하고 구멍을 닫아 사용 |
+| 한쪽에서만 찍힘 (반대편 관측 없음) | 찍힌 면만 복원하고 반대편은 평평한 막으로 닫음 (`dense.observed`가 작음) |
 | GPU 특징점 추출 실패 | CPU로 재시도 |
 | 텍스처 매핑 실패 | 형상만 출력 |
 
@@ -56,19 +58,19 @@ modelingengine/
 │  ├─ segment.py          분할 워커 관리, 마스크 왜곡 보정, 다중 뷰 마스크 투표
 │  ├─ segment_worker.py   BiRefNet 추론 (GPU 파이썬에서 별도 실행)
 │  ├─ color.py            이미지별 노출·화이트밸런스 보정
-│  ├─ mvs.py              OpenMVS 실행(조밀 점군 → 메쉬 → 정밀화 → 텍스처)
-│  ├─ fuse.py             2DGS 워커 관리, 2DGS + MVS 합성
-│  ├─ hole_fill.py        경계 루프 탐지 → 패치 → biharmonic 평활로 구멍 메움
-│  ├─ export.py           좌표 변환, GLB/STL/PLY 저장, PLY 정점 색
+│  ├─ mvs.py              OpenMVS 단계 실행기 Mvs: mesh() → refine() → texture()
+│  ├─ fuse.py             2DGS 워커 관리, 구멍 닫기·평활 마감
+│  ├─ surface.py          표면 공용 연산: 구멍 닫기(close_holes), 장력 보간(relax), 최대 성분
+│  ├─ export.py           뷰 없는 면 색칠, 좌표 변환, GLB/STL/PLY 저장, PLY 정점 색
 │  ├─ plyio.py            OpenMVS 점군 PLY 읽기·부분 저장
 │  ├─ tools.py            COLMAP/OpenMVS 탐색·실행, 시간 측정
 │  └─ gs/                 2DGS 워커 (GPU 파이썬에서 python -m photogrammetry.gs)
-│     ├─ __main__.py      워커 진입점: hull → prior → 학습 → TSDF 메쉬
+│     ├─ __main__.py      워커 진입점: hull → prior → 학습 → MVS 고정 → TSDF 메쉬
 │     ├─ scene.py         학습 뷰 로드
 │     ├─ hull.py          마스크 visual hull (투표식 space carving)
 │     ├─ priors.py        Depth Anything V2 기반 노멀 prior
 │     ├─ train.py         2DGS 학습 (RGB + 실루엣 + 노멀 손실)
-│     └─ mesh.py          렌더 깊이 TSDF 융합 → marching cubes
+│     └─ mesh.py          렌더 깊이 TSDF 융합 → 관측된 복셀만 marching cubes
 ├─ api/                   FastAPI 서버 A (Linux 운영, run_server.sh)
 ├─ server.py              FastAPI 서버 B (Windows, run_server.bat)
 ├─ scripts/install_tools.py  COLMAP·OpenMVS 바이너리를 tools/에 설치
@@ -104,7 +106,7 @@ export PG_GPU_PYTHON=/path/to/gpu-env/python
 | `COLMAP_PATH` | colmap 실행 파일 경로 (기본: tools/ → PATH) |
 | `OPENMVS_DIR` | OpenMVS 실행 파일 폴더 (기본: tools/ → PATH) |
 | `PG_WORK_ROOT` | 작업 폴더 위치 (출력 경로에 한글·공백이 있을 때 사용) |
-| `MKL_THREADING_LAYER=SEQUENTIAL` | Windows conda 환경에서 합성 단계 `splu` 크래시(0xc06d007f) 방지. CLI를 직접 실행할 때도 지정 권장 |
+| `MKL_THREADING_LAYER` | 패키지를 import할 때 값이 없으면 `SEQUENTIAL`로 설정합니다 (Windows conda 환경의 `splu` 크래시 0xc06d007f 방지). numpy를 먼저 import한 프로그램에서 쓸 때는 직접 지정하세요 |
 
 ## 사용 (CLI)
 
@@ -141,7 +143,11 @@ report = reconstruct("data/foot.mp4", "output/foot", config=cfg)
 | `fast` | 깊이맵 1/4 해상도, 정밀화 없음 |
 | `normal` | 깊이맵 1/2 해상도, 정밀화 |
 | `high` | 깊이맵 원본 해상도(최대 4096), 정밀화 |
-| `turbo` | 4분 이내 목표 (RTX 4070 + i7-13700F에서 3.4~3.9분). 영상 쌍 매칭, PatchMatch 반복 2회, 정밀화 끔(폴백 시에도), 텍스처 20만 면으로 축소, 가짜 굴곡 음영(`crease_shading`) |
+| `turbo` | 영상당 3분 제한용 (RTX 4070 + i7-13700F에서 2.5~2.7분). 프레임 최대 90장, 2DGS 4000회, 영상 쌍 매칭, PatchMatch 반복 2회, 정밀화 끔(폴백 시에도), 텍스처 20만 면으로 축소, 가짜 굴곡 음영(`crease_shading`) |
+
+특징점은 기본 SIFT이고, `feature_type="aliked"`로 ALIKED + LightGlue(COLMAP 내장, 첫 실행 때 ONNX 모델 다운로드)를 쓸 수 있습니다.
+사진 장수가 적을 때 등록률이 오르지만 삼각화 점은 줄고, GPU 없이는 매칭이 수 분 걸립니다.
+COLMAP 4.2 CUDA 빌드는 CUDA 13 런타임을 쓰므로 그보다 오래된 NVIDIA 드라이버에서는 GPU를 찾지 못하고 CPU로 재시도합니다(로그의 `num_cuda_devices > 0` 오류).
 
 정밀화(RefineMesh)는 2DGS 합성이 성공하면 결과가 버려지므로, 합성이 없을 때만 실행됩니다.
 
@@ -186,11 +192,11 @@ GET  /jobs/{job_id}/files/{fmt}  결과 다운로드 (glb | stl | ply)
 | `timings_sec`, `timings_detail_sec` | 단계별 시간 |
 | `color` | 색 보정 배율 범위, 트랙 색 편차 전/후 |
 | `dense.method` | 실제로 쓰인 방식 (`fused` 또는 `mvs`) |
-| `dense.mvs_agree` | MVS 점 중 2DGS 근처에 있는 비율 |
-| `dense.mvs_supported` | 2DGS 정점 중 MVS 근거가 있는 비율 |
-| `dense.refilled` | 재보간으로 대체된 정점 비율 (추정값 영역) |
+| `dense.mvs_override` | 2DGS·MVS가 겹친 픽셀 중 2DGS가 어긋나 MVS 깊이로 바뀐 비율 (2DGS가 부푼 정도) |
+| `dense.observed` | 합성 메쉬 정점 중 관측된 표면의 비율 (나머지는 구멍 패치 = 추정값 영역) |
 | `dense.hull_check` | hull과 마스크가 어긋난 뷰 비율 |
 | `mesh.watertight` | 닫힌 메쉬 여부 |
+| `mesh.texture_unseen` | 어느 뷰에도 안 보여 주변 색으로 칠한 면 비율 |
 | `mask_check` | 오분할로 버린 마스크 수와 이미지 이름 |
 | `silhouette` | 최종 메쉬 실루엣과 마스크의 뷰별 IoU (`iou_median`, `miss_median`: 메쉬가 못 덮은 마스크, `extra_median`: 마스크 밖 메쉬, `worst`: 가장 어긋난 5장) |
 | `seg_stats` | 분할 장수, 2단계(잘라내기) 분할 적용 장수 |
@@ -208,6 +214,7 @@ GET  /jobs/{job_id}/files/{fmt}  결과 다운로드 (glb | stl | ply)
 ## 한계
 
 - 스케일: 단안 SfM은 절대 크기를 알 수 없어 `--scale`로 보정해야 합니다.
-- 재보간·구멍 메움 영역: 관측 근거 없이 주변 곡면으로 추정한 표면입니다 (`dense.refilled`).
-- 피부와 배경이 모두 밋밋하면 MVS 근거가 부족해 합성 품질이 떨어집니다.
-- 비매니폴드 엣지가 남은 경우 구멍 메움으로도 watertight가 되지 않을 수 있습니다.
+- 구멍 패치 영역: 관측 근거 없이 주변 표면에서 추정한 표면입니다 (`1 - dense.observed`). 작은 구멍은 주변 곡률을 잇고, 큰 영역(찍히지 않은 발바닥, 다리 절단면)은 평평하게 닫히므로 실제 형상과 다릅니다.
+- 피부와 배경이 모두 밋밋하면 MVS 근거가 부족해 합성 품질이 떨어집니다. 형상 위치를 MVS가 정하므로 MVS가 울퉁불퉁한 영상(저화질)은 결과도 그만큼 거칩니다.
+- 분할 마스크에 받침대·의자·다리가 함께 잡히면 그 조각이 발목 쪽에 붙어 나옵니다 (마스크 투표로도 걸러지지 않는 경우).
+- 비매니폴드 엣지가 남은 경우 구멍을 닫아도 watertight가 되지 않을 수 있습니다.
