@@ -4,7 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field, asdict
 
 QUALITY_PRESETS = {
-    # turbo: 영상 하나당 3분 제한 (RTX 4070 + i7-13700F 실측 2.5~2.7분, 2026-12-28. COLMAP이 CPU로 돈 상태 기준).
+    # turbo: 영상 하나당 3분 제한 (RTX 4070 + i7-13700F 실측 2.7~3.0분, 2026-12-29 템플릿 정합 포함. COLMAP이 CPU로 돈 상태 기준).
     # - max_frames 90, gs_iters 4000: 임계 경로인 깊이맵(~80초)과 2DGS(~85초)를 함께 줄임.
     #   120장·6000회는 2.9~3.4분으로 제한을 넘는다.
     # - densify_iters 2: 3보다 빠르다. mvs_view_stride·특징점 수는 줄이지 않는다
@@ -74,6 +74,7 @@ class PipelineConfig:
     gs_image_size: int = 960             # 학습 해상도 (긴 변)
     gs_timeout_sec: float = 300.0
     gs_tsdf_res: int = 256               # TSDF 복셀 그리드 해상도 (클수록 2DGS 메쉬 밀도↑, O(res^3) 비용)
+    template: str = "foot"               # foot(내장 평균 발) | none | 템플릿 메쉬 경로. 닫힌 템플릿을 복원 표면에 맞춰 변형 (fused 전용)
 
     # ---- MVS (OpenMVS) ----
     densify_resolution_level: int = 1    # 0=원본, 1=1/2, 2=1/4

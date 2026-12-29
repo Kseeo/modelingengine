@@ -49,7 +49,7 @@ _STAGES = ("input", "sfm", "mvs", "export")
 
 
 def _finish_shape(mvs: Mvs, raw: Path, gs: GsJob | None) -> tuple[Path, dict]:
-    """열린 MVS 메쉬 → 닫힌 형상 메쉬와 report용 정보. 2DGS 합성, 안 되면 MVS 정밀화 + 구멍 닫기."""
+    """열린 MVS 메쉬 → 닫힌 형상 메쉬와 report용 정보. 템플릿 정합 > 2DGS 합성 > MVS 정밀화 + 구멍 닫기 순으로 폴백."""
     info = {"method": "mvs"}
     if gs is not None:
         t = time.time()
@@ -58,6 +58,12 @@ def _finish_shape(mvs: Mvs, raw: Path, gs: GsJob | None) -> tuple[Path, dict]:
         info["gs_wait_sec"] = round(time.time() - t, 1)  # MVS 이후 2DGS 대기 (임계 경로 판단용)
         if gs.hull_check:
             info["hull_check"] = gs.hull_check
+        if res is not None and res.get("fitted"):
+            info.update(method="template", gs_sec=res.get("total_sec"), gs_timings=res.get("timings_sec"),
+                        mvs_override=res.get("mvs_override"), template=res.get("template"))
+            mvs.laps.lap("template")
+            log.info("템플릿 정합 메쉬 사용 (근거 있는 정점 %.0f%%)", 100 * (res["template"] or {}).get("evidence", 0))
+            return Path(res["fitted"]), info
         if res is not None:
             try:
                 fused, stats = fuse(Path(res["shape"]), mvs.dir / "scene_mesh_fused.ply")
@@ -65,7 +71,7 @@ def _finish_shape(mvs: Mvs, raw: Path, gs: GsJob | None) -> tuple[Path, dict]:
                 log.warning("합성 실패 → MVS 메쉬 사용: %s", e)
             else:
                 info.update(method="fused", gs_sec=res.get("total_sec"), gs_timings=res.get("timings_sec"),
-                            mvs_override=res.get("mvs_override"), **stats)
+                            mvs_override=res.get("mvs_override"), template=res.get("template"), **stats)
                 mvs.laps.lap("fuse")
                 log.info("메쉬 정밀화 건너뜀 (2DGS 합성이 지오메트리를 대체함)")
                 return fused, info

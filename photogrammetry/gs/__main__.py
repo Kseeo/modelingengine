@@ -1,10 +1,11 @@
 """2DGS 워커: python -m photogrammetry.gs <job.json>
 
-job: dense_dir, mask_dir, out_dir, center, radius, iters, max_views, image_size, tsdf_res
+job: dense_dir, mask_dir, out_dir, center, radius, iters, max_views, image_size, tsdf_res, template
 학습은 MVS와 병렬로 돌고, 메쉬 추출은 메인 프로세스가 out_dir/mvs_mesh.txt에 MVS 메쉬 경로를
 적어 줄 때까지 기다린다 (2DGS 깊이를 MVS에 고정하기 위해).
-결과: out_dir/result.json (shape, mvs_override, timings_sec, vram_mb, ...)
+결과: out_dir/result.json (shape, fitted, template, mvs_override, timings_sec, vram_mb, ...)
       shape = 관측된 표면만 담은 열린 메쉬 mesh.ply (구멍은 fuse.py가 닫는다). hull.ply는 진단용.
+      fitted = 발 템플릿을 shape·MVS에 맞춘 닫힌 메쉬 fitted.ply (template.py). 발로 보이지 않으면 없음.
 """
 from __future__ import annotations
 
@@ -22,6 +23,7 @@ import trimesh
 from . import hull as hull_mod
 from . import mesh as mesh_mod
 from . import priors
+from .. import template as template_mod
 from .scene import Views, load_views
 from .train import TrainConfig, init_splats, train
 
@@ -154,7 +156,23 @@ def run(job: dict) -> dict:
         shape.export(out / "mesh.ply")
     log.info("메쉬: %d verts, %d faces (TSDF 뷰 %d장)", len(shape.vertices), len(shape.faces), len(views))
 
-    res = {"shape": str(out / "mesh.ply"), "views": len(views), "faces": len(shape.faces),
+    fitted, tpl_info = None, None
+    if job.get("template"):
+        with st("template"):
+            try:
+                tpl = trimesh.load(job["template"], process=False, force="mesh")
+                fine = trimesh.load(mvs_mesh, process=False, force="mesh") if mvs_mesh else None
+                sil = template_mod.make_views(views.viewmats, views.Ks, views.masks)
+                mesh, tpl_info = template_mod.fit(tpl, shape, fine, sil)
+                if mesh is not None:
+                    fitted = out / "fitted.ply"
+                    mesh.export(fitted)
+            except Exception as e:  # noqa: BLE001  (템플릿 실패는 치명적이지 않다 → 관측 표면으로 폴백)
+                log.warning("템플릿 정합 실패 → 관측 표면 사용: %s", e, exc_info=True)
+        log.info("템플릿 정합: %s", tpl_info)
+
+    res = {"shape": str(out / "mesh.ply"), "fitted": str(fitted) if fitted else None, "template": tpl_info,
+           "views": len(views), "faces": len(shape.faces),
            "timings_sec": st.timings, "vram_mb": st.vram,
            "total_sec": round(time.time() - t0, 1), "train": stats, "priors": prior_stats,
            "hull_check": hull_check, "bad_pose_views": int(bad.sum()),
