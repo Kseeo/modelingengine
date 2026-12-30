@@ -29,7 +29,7 @@ WORKER = Path(__file__).with_name("match_worker.py")
 SIDE = 1280            # 특징을 뽑는 해상도 (긴 변)
 K_FOOT, K_BACK = 3000, 1500   # 사진당 특징 수: 마스크 안 / 밖
 K_PHOTOS = 40          # 사진이 이보다 많으면 특징 수를 (이 값 / 사진 수)로 줄인다. 55장에서 12초가 줄고 후보의 점수는 같았다
-DRAWS_FEW = 3          # 사진이 K_PHOTOS 이하면 후보마다 이만큼 복원해 본다 (_reconstruct)
+DRAWS_FEW, DRAWS_MANY = 3, 2   # 후보마다 복원해 보는 횟수: 사진이 K_PHOTOS 이하일 때 / 그보다 많을 때 (_reconstruct)
 MIN_MATCHES = 15       # 쌍의 대응점이 이보다 적으면 버린다 (COLMAP 기본과 같다)
 HULL_GRID = 64         # 마스크 일치도를 재는 격자 (한 변의 칸 수)
 HULL_HALF = 0.6        # 격자의 반 폭: 카메라-초점 거리의 이 비율
@@ -201,7 +201,8 @@ class PhotoMatchJob:
         """대응점 후보마다 검증 + 전역 복원 + 마스크 일치도 (모두 병렬). draws > 1이면 난수 시드를 바꿔 여러 번.
 
         사진 간격이 넓은 세트는 같은 대응점으로도 검증(RANSAC)과 전역 복원의 답이 실행마다 달라진다: 32·34장으로 두 바퀴를
-        돈 촬영에서 마스크와 맞는 사진 수가 0~24장으로 흔들렸다. 그런 세트는 복원 한 번이 5~8초이므로 여러 번 해서 고른다."""
+        돈 촬영에서 마스크와 맞는 사진 수가 0~24장으로 흔들렸고, 47장 촬영에서도 all 후보가 6번 중 3번 0장이었다.
+        복원 한 번이 5~15초이므로 여러 번 해서 고른다 (55장에서 2번이 1번보다 3초, 3번은 10초 더 걸린다)."""
         base = self.out_dir
         db0 = base / "database.db"
         ids = _feature_database(sift_db, db0, base / "keypoints.npz")
@@ -243,7 +244,7 @@ class PhotoMatchJob:
                           **_consistency(sift_model, self.out_dir / "masks")})
         try:
             cands += self._reconstruct(colmap, sift_db, list(stats["candidates"]),
-                                       DRAWS_FEW if stats["images"] <= K_PHOTOS else 1)
+                                       DRAWS_FEW if stats["images"] <= K_PHOTOS else DRAWS_MANY)
         except (OSError, sqlite3.Error, ValueError, KeyError) as e:
             log.warning("학습 매칭 대응점을 COLMAP 데이터베이스에 넣지 못함 → SIFT 복원만 사용: %s", e)
         laps.lap("match_map")
