@@ -225,6 +225,10 @@ def run_sfm(colmap: Path, images_dir: Path, work: Path, cfg: PipelineConfig,
     aliked = cfg.feature_type == "aliked"
     feat_args = ["--FeatureExtraction.type", "ALIKED_N16ROT"] if aliked else []
     match_args = ["--FeatureMatching.type", "ALIKED_LIGHTGLUE"] if aliked else []
+    if not ordered and cfg.photo_focal_ratio > 0:
+        # 사진 입력: EXIF에 초점거리가 없으면 COLMAP은 긴 변 × 1.2에서 출발한다. 휴대폰 기본 카메라는 ≈ 0.7이라
+        # 76% 어긋나고, 전역 복원이 일부 카메라를 엉뚱한 곳에 놓는다 (EXIF가 있으면 COLMAP이 그 값을 쓴다)
+        feat_args += ["--ImageReader.default_focal_length_factor", str(cfg.photo_focal_ratio)]
 
     def colmap_run(*args):
         run([colmap, *args], cwd=work, log_file=logf, env_path=bin_dir)
