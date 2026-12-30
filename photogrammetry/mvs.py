@@ -1,6 +1,7 @@
 """MVS (OpenMVS): 조밀 점군 → 메쉬 → 정밀화 → 텍스처.
 
-Mvs 객체가 단계별로 실행한다: mesh() → (합성이 없으면) refine() → texture().
+Mvs 객체가 단계별로 실행한다: densify() → mesh() → (합성이 없으면) refine() → texture().
+발 형상 정합(dense_method="foot")은 densify()의 조밀 점군만 쓰고 나머지 단계는 폴백 때만 돈다.
 """
 from __future__ import annotations
 
@@ -18,7 +19,7 @@ from .plyio import points_and_colors, read_vertex_ply, write_vertex_subset
 from .segment import carve_by_masks
 from .sfm import camera_focus, make_focus_masks
 from .surface import close_holes, largest_component
-from .tools import EXE, Laps, ToolError, run
+from .tools import EXE, Laps, ToolError, fresh_dir, run
 
 log = logging.getLogger(__name__)
 
@@ -147,18 +148,23 @@ class Mvs:
         self.openmvs_dir, self.dense_dir, self.cfg = openmvs_dir, dense_dir, cfg
         self.depth_dir, self.seg = depth_dir, seg
         self.laps = laps or Laps()
-        self.dir = work / "mvs"
-        self.dir.mkdir(parents=True, exist_ok=True)
+        # 비우고 시작한다: 중단된 실행의 depth*.dmap이 남아 있으면 OpenMVS가 다시 계산하지 않고 그대로 읽어
+        # (포즈가 달라졌어도) 틀린 점군을 만든다
+        self.dir = fresh_dir(work / "mvs")
         self.log_file = work / "openmvs.log"
         self.dense_scene = self.dir / "scene_dense.mvs"
+        self.dense_ply: Path | None = None   # densify() 결과 (자르지 않은 전체 점군)
+        self.max_resolution = cfg.densify_max_resolution   # 깊이맵 긴 변 상한. 시간이 모자라면 파이프라인이 낮춘다
 
     def _tool(self, name: str, *args) -> None:
         # 기본 우선순위(낮음)는 다른 작업과 겹치면 크게 느려짐
         run([self.openmvs_dir / f"{name}{EXE}", *args, "-w", self.dir, "--max-threads", str(self.cfg.max_threads),
              "-v", "2", "--process-priority", "0"], cwd=self.dir, log_file=self.log_file, env_path=self.openmvs_dir)
 
-    def mesh(self) -> Path:
-        """조밀 점군 → 표면 메쉬 → 배경 제거 → 최대 성분. 구멍이 남은 열린 메쉬."""
+    def densify(self) -> Path:
+        """조밀 점군 (위치·법선·색·가시성). 이미 만들었으면 그 경로를 돌려준다."""
+        if self.dense_ply is not None:
+            return self.dense_ply
         cfg, mvs, dense_dir, seg = self.cfg, self.dir, self.dense_dir, self.seg
         scene = mvs / "scene.mvs"
         log.info("[MVS 1/5] COLMAP → OpenMVS 씬 변환")
@@ -177,13 +183,20 @@ class Mvs:
                 mask_args = ["--mask-path", mask_dir]
         self._tool("DensifyPointCloud", "-i", scene, "-o", self.dense_scene, *mask_args,
                    "--resolution-level", str(cfg.densify_resolution_level),
-                   "--max-resolution", str(cfg.densify_max_resolution),
+                   "--max-resolution", str(self.max_resolution),
                    "--number-views-fuse", str(cfg.densify_number_views_fuse),
                    "--iters", str(cfg.densify_iters),
                    "--geometric-iters", str(cfg.densify_geometric_iters),
                    # ROI 자르기·tower 모드 끔 (발끝 잘림·크래시 방지)
                    "--crop-to-roi", "0", "--tower-mode", "0")
-        dense_ply = _output_mesh(self.dense_scene, ".ply")
+        self.dense_ply = _output_mesh(self.dense_scene, ".ply")
+        self.laps.lap("densify")
+        return self.dense_ply
+
+    def mesh(self) -> Path:
+        """조밀 점군 → 표면 메쉬 → 배경 제거 → 최대 성분. 구멍이 남은 열린 메쉬."""
+        cfg, mvs, dense_dir, seg = self.cfg, self.dir, self.dense_dir, self.seg
+        dense_ply = self.densify()
         focus = camera_focus(dense_dir / "sparse" / "images.bin") if cfg.crop_to_focus else None
         if cfg.crop_to_focus and focus is None:
             log.warning("카메라들이 한 대상을 향하지 않아 초점 기준 자르기를 건너뜁니다.")

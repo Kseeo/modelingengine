@@ -43,8 +43,12 @@ def mask_votes(views: Views, pts: torch.Tensor, margin_px: int = 3) -> tuple[tor
 
 
 def carve(views: Views, center: np.ndarray, radius: float, res: int, ratio: float,
-          min_views: int, margin_px: int = 3) -> Hull:
-    """화면 안에 보이는 뷰 중 마스크 안 비율 ≥ ratio인 복셀만 유지 (오분할 뷰에 강건)."""
+          min_views: int, margin_px: int = 3, seen_ratio: float = 0.0) -> Hull:
+    """화면 안에 보이는 뷰 중 마스크 안 비율 ≥ ratio인 복셀만 유지 (오분할 뷰에 강건).
+
+    seen_ratio > 0: 가장 많이 찍힌 복셀이 찍힌 뷰 수의 이 비율보다 적은 뷰에만 찍힌 복셀은 버린다. 촬영 대상은 거의 모든 뷰에
+    찍히지만, 화면 밖으로 나가는 다리나 몇 뷰의 시선에만 걸친 공간은 소수의 뷰에서만 화면에 들어온다. 이런 곳은 반대 증거를 낼
+    뷰가 없어 넓은 덩어리로 남아 대상에 붙는다."""
     from scipy import ndimage
     from skimage.measure import marching_cubes
 
@@ -57,6 +61,8 @@ def carve(views: Views, center: np.ndarray, radius: float, res: int, ratio: floa
 
     inside, seen = mask_votes(views, pts, margin_px)
     occ = (seen >= min_views) & (inside.float() >= ratio * seen.float())
+    if seen_ratio > 0 and occ.any():
+        occ &= seen.float() >= seen_ratio * float(seen[occ].max())
     occ = occ.reshape(res, res, res).cpu().numpy()
 
     labels, n = ndimage.label(occ)

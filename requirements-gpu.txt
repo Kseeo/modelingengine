@@ -1,6 +1,6 @@
-# 분할(BiRefNet)·2DGS(gsplat) 워커용 파이썬 환경. PG_GPU_PYTHON으로 지정.
+# 분할(Grounding DINO + SAM, BiRefNet)·발 형상 정합·2DGS(gsplat) 워커용 파이썬 환경. PG_GPU_PYTHON으로 지정.
 # torch는 드라이버에 맞는 CUDA 빌드를 먼저 설치 (예: pip install torch --index-url https://download.pytorch.org/whl/cu121)
-# gsplat은 torch/CUDA 버전에 맞는 휠 (예: --index-url https://docs.gsplat.studio/whl/pt22cu121)
+# gsplat은 torch/CUDA 버전에 맞는 휠 (예: --index-url https://docs.gsplat.studio/whl/pt22cu121). dense_method="fused"에서만 쓴다
 torch
 gsplat
 transformers<4.50
@@ -13,3 +13,10 @@ numpy<2
 scipy
 trimesh
 Pillow
+# 가림 구분·학습 법선 결합(photogrammetry/normals.py): Depth Anything 3의 네트워크만 쓰므로 패키지는 의존성 없이 따로 설치한다.
+#   pip install --no-deps "git+https://github.com/ByteDance-Seed/Depth-Anything-3.git@3d835ec1a5802d64a8b8b15f817a1ab54809bfe4"
+# (패키지 requirements를 따라가면 xformers·open3d·gradio 등이 딸려 와 torch 버전이 바뀔 수 있다. 없으면 두 단계를 건너뛴다)
+omegaconf
+addict
+safetensors
+huggingface_hub

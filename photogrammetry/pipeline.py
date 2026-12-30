@@ -15,11 +15,12 @@ from . import inputs
 from .color import balance_colors
 from .config import PipelineConfig
 from .export import export_models
-from .mvs import Mvs
+from .foot import FootJob
 from .fuse import GsJob, fuse
+from .mvs import Mvs
 from .segment import SegmentJob, reject_inconsistent_masks, silhouette_check, undistort_masks
 from .sfm import run_sfm
-from .tools import Laps, disable_power_throttling, find_colmap, find_openmvs_dir, fresh_dir
+from .tools import Laps, ToolError, disable_power_throttling, find_colmap, find_openmvs_dir, fresh_dir
 
 log = logging.getLogger(__name__)
 
@@ -48,6 +49,32 @@ def _workspace(output_dir: Path, name: str) -> Path:
 _STAGES = ("input", "sfm", "mvs", "export")
 
 
+def _foot_shape(mvs: Mvs, foot: FootJob) -> tuple[dict | None, dict]:
+    """발 형상 정합: 조밀 점군만 만들어 워커에 넘기고 (워커 결과, report용 정보)를 받는다.
+
+    결과가 None이면 호출 쪽이 MVS 메쉬 경로로 폴백한다. 조밀 점군이 실패해도 워커는 실루엣·법선만으로 발을 만든다."""
+    info, error = {"method": "foot"}, None
+    try:
+        points = mvs.densify()
+    except ToolError as e:
+        points, error = None, e
+        log.warning("조밀 점군 실패 → 실루엣·법선만으로 발 형상을 만듭니다: %s", str(e).splitlines()[0])
+    foot.provide_points(points)
+    res = foot.wait()
+    mvs.laps.lap("foot")
+    if res is None:
+        if error is not None:
+            raise error   # 점군도 발 형상도 없으면 폴백할 재료가 없다
+        log.warning("발 형상 결과 없음 (%s) → MVS 메쉬 경로로 폴백", foot.reason)
+        return None, {"foot_failed": foot.reason}
+    info.update(foot_sec=res.get("total_sec"), foot_timings=res.get("timings_sec"), foot=res.get("foot"),
+                bake=res.get("bake"), points_used=points is not None)
+    fi = res.get("foot") or {}
+    log.info("발 형상 사용 (점 근거 있는 정점 %.0f%%, 법선 결합 %s, 실루엣 IoU %.2f)", 100 * fi.get("evidence", 0),
+             "적용" if (fi.get("normals") or {}).get("applied") else "없음", fi.get("iou", 0))
+    return res, info
+
+
 def _finish_shape(mvs: Mvs, raw: Path, gs: GsJob | None) -> tuple[Path, dict]:
     """열린 MVS 메쉬 → 닫힌 형상 메쉬와 report용 정보. 템플릿 정합 > 2DGS 합성 > MVS 정밀화 + 구멍 닫기 순으로 폴백."""
     info = {"method": "mvs"}
@@ -60,9 +87,12 @@ def _finish_shape(mvs: Mvs, raw: Path, gs: GsJob | None) -> tuple[Path, dict]:
             info["hull_check"] = gs.hull_check
         if res is not None and res.get("fitted"):
             info.update(method="template", gs_sec=res.get("total_sec"), gs_timings=res.get("timings_sec"),
-                        mvs_override=res.get("mvs_override"), template=res.get("template"))
+                        mvs_override=res.get("mvs_override"), template=res.get("template"),
+                        normals=res.get("normals"))
             mvs.laps.lap("template")
-            log.info("템플릿 정합 메쉬 사용 (근거 있는 정점 %.0f%%)", 100 * (res["template"] or {}).get("evidence", 0))
+            log.info("템플릿 정합 메쉬 사용 (근거 있는 정점 %.0f%%, 법선 결합 %s)",
+                     100 * (res["template"] or {}).get("evidence", 0),
+                     "적용" if (res.get("normals") or {}).get("applied") else "없음")
             return Path(res["fitted"]), info
         if res is not None:
             try:
@@ -131,6 +161,8 @@ def reconstruct(input_path: str | Path, output_dir: str | Path, name: str | None
     sfm_laps = Laps()
     try:
         sfm = run_sfm(colmap, images_dir, work, cfg, single_camera, ordered=(kind == "video"), laps=sfm_laps)
+        if seg:
+            seg.provide_poses(sfm.model_dir)  # 발 전용 분할은 포즈를 받아 3D 합의로 마스크를 확정한다
         seg_raw = seg.wait() if seg else None
         sfm_laps.lap("seg_wait")  # SfM 이후 분할 대기
     except BaseException:
@@ -155,28 +187,48 @@ def reconstruct(input_path: str | Path, output_dir: str | Path, name: str | None
             mask_check = reject_inconsistent_masks(*seg_dirs, sfm.dense_dir / "sparse", cfg)
         except Exception as e:  # noqa: BLE001
             log.warning("오분할 검사 실패 → 마스크 그대로 사용: %s", e)
-    gs = None
-    if cfg.dense_method == "fused":
-        if seg_dirs is None:
-            log.warning("분할 마스크가 없어 2DGS 합성을 건너뜁니다 (MVS만 사용).")
-        else:
-            gs = GsJob(sfm.dense_dir, seg_dirs[1], work, cfg)
+    gs = foot = None
+    if cfg.dense_method in ("foot", "fused") and seg_dirs is None:
+        log.warning("분할 마스크가 없어 %s 경로를 건너뜁니다 (MVS만 사용).", cfg.dense_method)
+    elif cfg.dense_method == "foot":
+        foot = FootJob(sfm.dense_dir, seg_dirs[1], work, cfg)
+    elif cfg.dense_method == "fused":
+        gs = GsJob(sfm.dense_dir, seg_dirs[1], work, cfg)
     mvs_laps.lap("seg_undistort")
 
-    log.info("=== [3/4] Dense: MVS%s + 메쉬 + 텍스처 ===", " ∥ 2DGS 합성" if gs else "")
+    log.info("=== [3/4] Dense: MVS%s ===", " 조밀 점군 ∥ 발 형상 정합 + 텍스처" if foot
+             else (" ∥ 2DGS 합성" if gs else "") + " + 메쉬 + 텍스처")
     progress("mvs")
     mvs = Mvs(openmvs, sfm.dense_dir, work, cfg, sfm.depth_dir, seg_dirs, mvs_laps)
+    spent = time.time() - t0
+    if 0 < cfg.densify_late_sec < spent and cfg.densify_late_resolution < mvs.max_resolution:
+        # 깊이맵 시간은 화소 수에 비례한다. 앞 단계가 길었던 영상만 해상도를 낮춰 전체 시간 제한을 지킨다
+        log.info("깊이맵 시작까지 %.0f초 (기준 %.0f초 초과) → 깊이맵 긴 변 상한 %d → %d", spent, cfg.densify_late_sec,
+                 mvs.max_resolution, cfg.densify_late_resolution)
+        mvs.max_resolution = cfg.densify_late_resolution
+    res, fusion = None, {}
     try:
-        shape_path, fusion = _finish_shape(mvs, mvs.mesh(), gs)
+        if foot:
+            res, fusion = _foot_shape(mvs, foot)
+        if res is None:
+            shape_path, info = _finish_shape(mvs, mvs.mesh(), gs)
+            fusion = {**info, **fusion}
     finally:
-        if gs:
-            gs.cancel()
-    mesh_path = mvs.texture(shape_path) if cfg.texture else shape_path
+        for job in (gs, foot):
+            if job:
+                job.cancel()
+    if res is not None:
+        # 발 기준 좌표(Z-up)의 형상·텍스처 메쉬. 실루엣 검사는 SfM 좌표의 같은 메쉬로 한다
+        shape_path, check_path = Path(res["shape"]), Path(res["world"])
+        mesh_path = Path(res["textured"]) if res.get("textured") else shape_path
+    else:
+        check_path = shape_path
+        mesh_path = mvs.texture(shape_path) if cfg.texture else shape_path
 
     silhouette = None
     if seg_dirs is not None:
         try:
-            silhouette = silhouette_check(shape_path, sfm.dense_dir / "sparse", seg_dirs[1])
+            silhouette = silhouette_check(check_path, sfm.dense_dir / "sparse", seg_dirs[1])
             log.info("실루엣 검사 (메쉬 vs 마스크): %s", {k: v for k, v in (silhouette or {}).items() if k != "worst"})
         except Exception as e:  # noqa: BLE001
             log.warning("실루엣 검사 실패: %s", e)
@@ -186,7 +238,8 @@ def reconstruct(input_path: str | Path, output_dir: str | Path, name: str | None
     log.info("=== [4/4] 내보내기 ===")
     progress("export")
     info = export_models(mesh_path, output_dir, name, cfg.formats, cfg.scale, cfg.place_on_ground,
-                         shape_path=shape_path, color_source=mvs.dir / "scene_dense.ply")
+                         shape_path=shape_path, color_source=None if res is not None else mvs.dir / "scene_dense.ply",
+                         z_up=res is not None)
 
     timings["export"] = round(time.time() - t0 - sum(timings.values()), 1)
     report = {
@@ -202,7 +255,7 @@ def reconstruct(input_path: str | Path, output_dir: str | Path, name: str | None
         "mask_check": mask_check,
         "silhouette": silhouette,
         "color": color,
-        "dense": fusion,
+        "dense": {**fusion, "densify_max_resolution": mvs.max_resolution},
         "mesh": info,
         "units": "임의 단위 (SfM은 절대 스케일을 모름. --scale로 보정)" if cfg.scale == 1.0 else f"scale x{cfg.scale}",
         "workspace": str(work) if cfg.keep_workspace else None,

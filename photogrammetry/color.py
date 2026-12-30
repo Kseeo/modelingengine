@@ -25,6 +25,7 @@ PATCH = 5               # 관측 색 = 주변 PATCH×PATCH 평균 (노이즈 완
 VALID_RANGE = (8, 245)  # 이 범위 밖 채널(포화·암부)이 있는 관측 제외
 MIN_TRACK = 3           # 이보다 적은 이미지에서 보인 점은 제외
 MIN_OBS = 30            # 관측이 이보다 적은 이미지는 보정하지 않음
+MAX_POINTS = 8000       # 풀이에 쓰는 3D 점 상한. 무늬 많은 배경(카펫)은 점이 5만 개를 넘어 풀이만 30초가 걸렸다
 MAX_CORR = 2.0          # 보정 배율 상한 (하한은 역수). 실측 영상의 역광 구간이 ~1.9배
 SKIP_BELOW = 0.02       # 보정 배율이 1에서 이만큼도 안 벗어나면 이미지를 다시 쓰지 않음
 
@@ -88,6 +89,11 @@ def balance_colors(dense_dir: Path, workers: int = 8) -> dict | None:
     img_idx, pid, col = img_idx[ok], pid[ok], col[ok]
     _, inv, cnt = np.unique(pid, return_inverse=True, return_counts=True)
     keep = cnt[inv] >= MIN_TRACK
+    tracked = np.flatnonzero(cnt >= MIN_TRACK)
+    if len(tracked) > MAX_POINTS:   # 이미지별 배율 90개를 푸는 데는 일부 점이면 충분하다 (시간은 관측 수에 비례)
+        pick = np.zeros(len(cnt), bool)
+        pick[np.random.default_rng(0).choice(tracked, MAX_POINTS, replace=False)] = True
+        keep &= pick[inv]
     _, pt_idx = np.unique(inv[keep], return_inverse=True)
     img_idx, y = img_idx[keep], np.log(col[keep])
     n_img, n_pts = len(names), int(pt_idx.max()) + 1 if len(pt_idx) else 0

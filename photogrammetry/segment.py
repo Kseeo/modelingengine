@@ -1,4 +1,7 @@
-"""발 분할 마스크 (BiRefNet): SfM과 병렬 생성 → 왜곡 보정 → 깊이맵 마스크·메쉬 다중 뷰 투표."""
+"""발 분할 마스크: SfM과 병렬 생성 → 왜곡 보정 → 깊이맵 마스크·메쉬 다중 뷰 투표.
+
+기본은 발 전용 분할(footseg_worker.py: 글자 프롬프트 검출 + SAM, SfM 포즈로 3D 합의)이고,
+합의가 서지 않거나 실패하면 돌출 물체 분할(segment_worker.py: BiRefNet)로 폴백한다."""
 from __future__ import annotations
 
 import json
@@ -20,6 +23,8 @@ from .tools import disable_power_throttling, fresh_dir
 log = logging.getLogger(__name__)
 
 WORKER = Path(__file__).with_name("segment_worker.py")
+FOOT_WORKER = Path(__file__).with_name("footseg_worker.py")
+POSES_SIGNAL = "poses.json"   # 발 전용 워커와 약속한 파일명
 MASK_OFF_VIEW = 0.3   # 합의 hull 투영 중 마스크 밖 비율이 이보다 크면 오분할 뷰
 MASK_BAD_MAX = 0.4    # 오분할 뷰가 이 비율을 넘으면 마스크가 아니라 포즈·hull 문제로 보고 제거하지 않음
 
@@ -40,26 +45,80 @@ def gpu_python(cfg: PipelineConfig) -> str:
             or sys.executable)
 
 
+def _pose_job(model_dir: Path) -> dict | None:
+    """발 전용 워커에 넘길 포즈: 원본(왜곡 보정 전) 이미지 기준 카메라 + 촬영 초점. 한 대상을 향하지 않으면 None."""
+    focus = camera_focus(model_dir / "images.bin")
+    if focus is None:
+        return None
+    cams = read_camera_models(model_dir / "cameras.bin")
+    out = []
+    for name, r, t, cam_id in read_images(model_dir / "images.bin"):
+        model_id, w, h, p = cams[cam_id]
+        if model_id in (0, 2, 3):      # SIMPLE_PINHOLE, SIMPLE_RADIAL, RADIAL: f, cx, cy, [k1, k2]
+            fx, fy, cx, cy, dist = p[0], p[0], p[1], p[2], list(p[3:5])
+        elif model_id in (1, 4):       # PINHOLE, OPENCV: fx, fy, cx, cy, [k1, k2, p1, p2]
+            fx, fy, cx, cy, dist = p[0], p[1], p[2], p[3], list(p[4:8])
+        else:                          # 그 밖의 모델은 왜곡 무시 (상자·투표에는 충분)
+            fx, fy, cx, cy, dist = p[0], p[1], p[2], p[3], []
+        out.append({"name": name, "R": r.tolist(), "t": t.tolist(), "fx": fx, "fy": fy, "cx": cx, "cy": cy,
+                    "w": int(w), "h": int(h), "dist": dist})
+    return {"cameras": out, "center": focus[0].tolist(), "distance": focus[1]}
+
+
 class SegmentJob:
-    """분할 워커 프로세스 (SfM과 병렬)."""
+    """분할 워커 프로세스 (SfM과 병렬).
+
+    발 전용 분할(seg_method="foot")은 두 단계다: 워커가 포즈 없이 후보 상자·임베딩을 만들어 두고,
+    SfM이 끝나면 provide_poses()로 받은 포즈로 3D 합의를 내 마스크를 쓴다."""
 
     def __init__(self, images_dir: Path, out_dir: Path, cfg: PipelineConfig, log_file: Path):
+        self.images_dir, self.cfg, self.log_file = images_dir, cfg, log_file
         self.out_dir = fresh_dir(out_dir)
         self.t0 = time.time()
         self.stats = None
+        self.foot = cfg.seg_method == "foot"
+        self.proc = self._start(self.foot, "w")
+
+    def _start(self, foot: bool, mode: str) -> subprocess.Popen | None:
+        cfg = self.cfg
         python = gpu_python(cfg)
-        self.log_fh = open(log_file, "w", encoding="utf-8")
+        if foot:
+            cmd = [python, str(FOOT_WORKER), str(self.images_dir), str(self.out_dir), cfg.seg_detector, cfg.seg_sam]
+        else:
+            cmd = [python, str(WORKER), str(self.images_dir), str(self.out_dir), cfg.seg_model, str(cfg.seg_size),
+                   str(cfg.seg_crop_pad), str(cfg.seg_crop_max_frac)]
+        self.log_fh = open(self.log_file, mode, encoding="utf-8")
         try:
-            self.proc = subprocess.Popen(
-                [python, str(WORKER), str(images_dir), str(out_dir), cfg.seg_model, str(cfg.seg_size),
-                 str(cfg.seg_crop_pad), str(cfg.seg_crop_max_frac)],
-                stdout=self.log_fh, stderr=subprocess.STDOUT)
+            proc = subprocess.Popen(cmd, stdout=self.log_fh, stderr=subprocess.STDOUT)
         except OSError as e:
             log.warning("분할 워커 실행 실패 (%s): %s", python, e)
-            self.proc = None
-        else:
-            disable_power_throttling(self.proc)
-            log.info("발 분할 시작 (BiRefNet, 백그라운드): %s", python)
+            return None
+        disable_power_throttling(proc)
+        log.info("발 분할 시작 (%s, 백그라운드): %s", "발 검출 + SAM" if foot else "BiRefNet", python)
+        return proc
+
+    def provide_poses(self, model_dir: Path) -> None:
+        """발 전용 워커에 SfM 포즈를 알린다 (왜곡 보정 전 모델). 카메라가 한 대상을 향하지 않으면 BiRefNet으로 바꾼다."""
+        if not self.foot or self.proc is None:
+            return
+        job = _pose_job(model_dir)
+        if job is None:
+            log.warning("카메라들이 한 대상을 향하지 않아 발 전용 분할을 쓸 수 없습니다 → BiRefNet 분할")
+            self._fallback()
+            return
+        tmp = self.out_dir / (POSES_SIGNAL + ".tmp")
+        tmp.write_text(json.dumps(job), encoding="utf-8")
+        os.replace(tmp, self.out_dir / POSES_SIGNAL)  # 워커가 쓰다 만 파일을 읽지 않도록 원자적 교체
+
+    def _fallback(self) -> None:
+        """발 전용 워커를 접고 BiRefNet 워커를 띄운다 (이후 wait()가 기다린다)."""
+        if self.proc is not None and self.proc.poll() is None:
+            self.proc.kill()
+            self.proc.wait()
+        self.log_fh.close()
+        self.foot = False
+        self.out_dir = fresh_dir(self.out_dir)
+        self.proc = self._start(False, "a")
 
     def wait(self) -> Path | None:
         """마스크 폴더. 실패 시 None."""
@@ -68,12 +127,18 @@ class SegmentJob:
         t = time.time()
         code = self.proc.wait()
         self.log_fh.close()
+        if code != 0 and self.foot:
+            log.warning("발 전용 분할 실패 (종료 코드 %d: %s) → BiRefNet 분할로 다시 시도. 로그: %s", code,
+                        "발 후보의 3D 합의 없음" if code == 3 else "오류", self.log_file)
+            self._fallback()
+            return self.wait()
         if code != 0:
-            log.warning("발 분할 실패 (종료 코드 %d) → 원형 마스크 사용. 로그: %s", code, self.log_fh.name)
+            log.warning("발 분할 실패 (종료 코드 %d) → 원형 마스크 사용. 로그: %s", code, self.log_file)
             return None
         log.info("발 분할 완료 (총 %.1f초, SfM 이후 대기 %.1f초)", time.time() - self.t0, time.time() - t)
         try:
             self.stats = json.loads((self.out_dir / "seg_stats.json").read_text(encoding="utf-8"))
+            self.stats["method"] = "foot" if self.foot else "salient"
             log.info("분할 통계: %s", self.stats)
         except (OSError, ValueError):
             self.stats = None

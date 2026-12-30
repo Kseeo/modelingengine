@@ -1,7 +1,8 @@
 """2DGS 워커 실행 + 마감.
 
 2DGS 워커를 MVS와 병렬로 학습시키고, MVS 메쉬가 나오면 워커에 알려 2DGS 깊이를 MVS에 고정한
-메쉬를 받는다 (gs/mesh.py). 워커는 이어서 발 템플릿을 그 표면에 맞춰 닫힌 발 메쉬를 만든다 (template.py).
+메쉬를 받는다 (gs/mesh.py). 워커는 이어서 발 템플릿을 그 표면에 맞춰 닫힌 발 메쉬를 만들고 (template.py),
+학습 법선으로 굴곡을 바로잡는다 (normals.py).
 템플릿을 쓰지 않거나 정합이 실패하면 여기서 열린 메쉬의 구멍을 원판 패치로 닫고 평활한다 (fuse).
 """
 from __future__ import annotations
@@ -56,7 +57,8 @@ class GsJob:
         job = {"dense_dir": str(dense_dir), "mask_dir": str(mask_dir), "out_dir": str(self.out),
                "center": focus.tolist(), "radius": cfg.crop_radius_factor * dist,
                "iters": cfg.gs_iters, "max_views": cfg.gs_max_views, "image_size": cfg.gs_image_size,
-               "tsdf_res": cfg.gs_tsdf_res, "template": template_path(cfg)}
+               "tsdf_res": cfg.gs_tsdf_res, "template": template_path(cfg),
+               "normals": "" if cfg.normal_model == "none" else cfg.normal_model}
         job_file = self.out / "job.json"
         job_file.write_text(json.dumps(job), encoding="utf-8")
         self.log_fh = open(self.out / "gs.log", "w", encoding="utf-8")

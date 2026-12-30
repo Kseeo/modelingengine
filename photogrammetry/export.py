@@ -152,8 +152,10 @@ def _ply_vertex_colors(mesh: trimesh.Trimesh, visual: trimesh.Scene, color_sourc
 
 def export_models(mesh_path: Path, out_dir: Path, name: str, formats: list[str],
                   scale: float = 1.0, place_on_ground: bool = True,
-                  shape_path: Path | None = None, color_source: Path | None = None) -> dict:
-    """mesh_path → GLB, shape_path(없으면 mesh_path) → STL/PLY/OBJ. 두 메쉬에 같은 변환 적용."""
+                  shape_path: Path | None = None, color_source: Path | None = None, z_up: bool = False) -> dict:
+    """mesh_path → GLB, shape_path(없으면 mesh_path) → STL/PLY/OBJ. 두 메쉬에 같은 변환 적용.
+
+    z_up: 입력이 이미 Z-up 좌표(발 기준 좌표: 발끝 +x, 위 +z)이면 True. 아니면 COLMAP 좌표(위 = -Y)로 보고 돌린다."""
     visual = trimesh.load(mesh_path, force="scene")
     if not visual.geometry:
         raise ValueError(f"빈 메쉬입니다: {mesh_path}")
@@ -163,7 +165,7 @@ def export_models(mesh_path: Path, out_dir: Path, name: str, formats: list[str],
         unseen = max(unseen, ratio)
     shape = trimesh.load(shape_path, force="scene") if shape_path and shape_path != mesh_path else visual
 
-    xf = _COLMAP_TO_ZUP.copy()
+    xf = np.eye(4) if z_up else _COLMAP_TO_ZUP.copy()
     xf[:3, :3] *= scale
     shape.apply_transform(xf)
     if place_on_ground:

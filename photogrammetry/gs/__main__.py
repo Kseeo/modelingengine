@@ -1,11 +1,12 @@
 """2DGS 워커: python -m photogrammetry.gs <job.json>
 
-job: dense_dir, mask_dir, out_dir, center, radius, iters, max_views, image_size, tsdf_res, template
+job: dense_dir, mask_dir, out_dir, center, radius, iters, max_views, image_size, tsdf_res, template, normals
 학습은 MVS와 병렬로 돌고, 메쉬 추출은 메인 프로세스가 out_dir/mvs_mesh.txt에 MVS 메쉬 경로를
 적어 줄 때까지 기다린다 (2DGS 깊이를 MVS에 고정하기 위해).
-결과: out_dir/result.json (shape, fitted, template, mvs_override, timings_sec, vram_mb, ...)
+결과: out_dir/result.json (shape, fitted, template, normals, mvs_override, timings_sec, vram_mb, ...)
       shape = 관측된 표면만 담은 열린 메쉬 mesh.ply (구멍은 fuse.py가 닫는다). hull.ply는 진단용.
       fitted = 발 템플릿을 shape·MVS에 맞춘 닫힌 메쉬 fitted.ply (template.py). 발로 보이지 않으면 없음.
+               학습 법선이 있으면 굴곡을 법선에 맞춘 뒤의 메쉬다 (normals.py, 그 전 메쉬는 진단용 fitted_raw.ply).
 """
 from __future__ import annotations
 
@@ -23,6 +24,7 @@ import trimesh
 from . import hull as hull_mod
 from . import mesh as mesh_mod
 from . import priors
+from .. import normals as normals_mod
 from .. import template as template_mod
 from .scene import Views, load_views
 from .train import TrainConfig, init_splats, train
@@ -142,6 +144,13 @@ def run(job: dict) -> dict:
             views = _subset(views, good)
         depths, alphas = mesh_mod.render_depths(splats, views)
         valid = (alphas > 0.5) & (F.max_pool2d(views.masks[:, None], 5, 1, 2)[:, 0] > 0.5)
+    nrm = None
+    if job.get("template") and job.get("normals"):
+        with st("normals"):  # 메쉬가 필요 없는 추론이라 MVS를 기다리는 동안 돌린다 (대개 유휴 구간)
+            try:
+                nrm = normals_mod.predict(views, job["normals"])
+            except Exception as e:  # noqa: BLE001  (패키지·가중치가 없어도 템플릿 결과는 낸다)
+                log.warning("법선 예측 실패 → 법선 결합 생략: %s", e)
     with st("mvs_wait"):
         mvs_mesh = wait_for_mvs(out)
     override = None
@@ -156,7 +165,7 @@ def run(job: dict) -> dict:
         shape.export(out / "mesh.ply")
     log.info("메쉬: %d verts, %d faces (TSDF 뷰 %d장)", len(shape.vertices), len(shape.faces), len(views))
 
-    fitted, tpl_info = None, None
+    fitted, mesh, tpl_info, nrm_info = None, None, None, None
     if job.get("template"):
         with st("template"):
             try:
@@ -164,14 +173,24 @@ def run(job: dict) -> dict:
                 fine = trimesh.load(mvs_mesh, process=False, force="mesh") if mvs_mesh else None
                 sil = template_mod.make_views(views.viewmats, views.Ks, views.masks)
                 mesh, tpl_info = template_mod.fit(tpl, shape, fine, sil)
-                if mesh is not None:
-                    fitted = out / "fitted.ply"
-                    mesh.export(fitted)
             except Exception as e:  # noqa: BLE001  (템플릿 실패는 치명적이지 않다 → 관측 표면으로 폴백)
                 log.warning("템플릿 정합 실패 → 관측 표면 사용: %s", e, exc_info=True)
         log.info("템플릿 정합: %s", tpl_info)
+    if mesh is not None and nrm is not None:
+        with st("normal_refine"):
+            try:
+                mesh.export(out / "fitted_raw.ply")  # 진단용
+                mesh, nrm_info = normals_mod.refine(mesh, nrm)
+                nrm_info["predict_sec"] = nrm.sec
+            except Exception as e:  # noqa: BLE001  (실패하면 템플릿 정합 결과 그대로)
+                log.warning("법선 결합 실패 → 템플릿 정합 결과 사용: %s", e, exc_info=True)
+        log.info("법선 결합: %s", nrm_info)
+    if mesh is not None:
+        fitted = out / "fitted.ply"
+        mesh.export(fitted)
 
     res = {"shape": str(out / "mesh.ply"), "fitted": str(fitted) if fitted else None, "template": tpl_info,
+           "normals": nrm_info,
            "views": len(views), "faces": len(shape.faces),
            "timings_sec": st.timings, "vram_mb": st.vram,
            "total_sec": round(time.time() - t0, 1), "train": stats, "priors": prior_stats,
