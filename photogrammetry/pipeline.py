@@ -16,6 +16,7 @@ from .color import balance_colors
 from .config import PipelineConfig
 from .export import export_models
 from .foot import FootJob
+from .photomatch import PhotoMatchJob
 from .fuse import GsJob, fuse
 from .mvs import Mvs
 from .segment import SegmentJob, reject_inconsistent_masks, silhouette_check, undistort_masks
@@ -47,6 +48,28 @@ def _workspace(output_dir: Path, name: str) -> Path:
 
 
 _STAGES = ("input", "sfm", "mvs", "export")
+
+
+# 믿기 어려운 결과의 기준. 발이 아닌 대상 3건과 카메라가 어긋난 촬영은 근거 0.00·IoU 0.40~0.69였고,
+# 시험 영상 31개의 최저는 근거 0.10·IoU 0.74(둘 다 화질이 가장 낮은 영상, 실행에 따라 IoU 0.74~0.84)였다
+QUALITY_MIN_EVIDENCE = 0.05   # 조밀 점 근거가 있는 정점 비율. 이 아래면 형상이 사실상 템플릿 그대로다
+QUALITY_MIN_IOU = 0.65        # 최종 실루엣 IoU
+
+
+def _quality(dense: dict) -> dict:
+    """발 형상 결과를 믿을 수 있는지. 결과 파일은 그대로 내보내고, 믿기 어려운 이유만 적는다.
+
+    발이 아닌 대상이나 카메라가 어긋난 촬영도 템플릿을 실루엣에 맞춘 '발 모양'은 나오므로, 받는 쪽이 걸러야 한다."""
+    issues = []
+    foot = dense.get("foot") or {}
+    if dense.get("foot_failed"):
+        issues.append(f"발 형상 정합 실패 ({dense['foot_failed']}): MVS 메쉬를 내보냄")
+    elif dense.get("method") == "foot":
+        if foot.get("evidence", 0) < QUALITY_MIN_EVIDENCE:
+            issues.append(f"조밀 점 근거가 있는 정점이 {100 * foot.get('evidence', 0):.0f}%: 형상이 평균 발 템플릿에 가깝다")
+        if foot.get("iou", 0) < QUALITY_MIN_IOU:
+            issues.append(f"실루엣 IoU {foot.get('iou', 0):.2f}: 형상이 마스크와 맞지 않는다")
+    return {"ok": not issues, "issues": issues}
 
 
 def _foot_shape(mvs: Mvs, foot: FootJob) -> tuple[dict | None, dict]:
@@ -158,9 +181,13 @@ def reconstruct(input_path: str | Path, output_dir: str | Path, name: str | None
     log.info("=== [2/4] SfM: 카메라 포즈 추정 ===")
     progress("sfm")
     seg = SegmentJob(images_dir, work / "seg_raw", cfg, work / "segment.log") if cfg.seg_masks else None
+    # 사진 입력은 이웃 사진의 간격이 커서 학습 매칭 후보를 함께 만들어 고른다 (영상은 SIFT로 충분하다)
+    match = (PhotoMatchJob(images_dir, work / "match", cfg, work / "match.log")
+             if kind == "images" and cfg.photo_matching == "learned" else None)
     sfm_laps = Laps()
     try:
-        sfm = run_sfm(colmap, images_dir, work, cfg, single_camera, ordered=(kind == "video"), laps=sfm_laps)
+        sfm = run_sfm(colmap, images_dir, work, cfg, single_camera, ordered=(kind == "video"), laps=sfm_laps,
+                      photo_match=match)
         if seg:
             seg.provide_poses(sfm.model_dir)  # 발 전용 분할은 포즈를 받아 3D 합의로 마스크를 확정한다
         seg_raw = seg.wait() if seg else None
@@ -169,6 +196,9 @@ def reconstruct(input_path: str | Path, output_dir: str | Path, name: str | None
         if seg:
             seg.cancel()
         raise
+    finally:
+        if match:
+            match.cancel()
 
     timings["sfm"] = round(time.time() - t0 - sum(timings.values()), 1)
     mvs_laps = Laps()
@@ -242,6 +272,9 @@ def reconstruct(input_path: str | Path, output_dir: str | Path, name: str | None
                          z_up=res is not None)
 
     timings["export"] = round(time.time() - t0 - sum(timings.values()), 1)
+    quality = _quality(fusion) if cfg.dense_method == "foot" else None
+    if quality and not quality["ok"]:
+        log.warning("결과를 믿기 어렵습니다: %s", "; ".join(quality["issues"]))
     report = {
         "name": name,
         "input": str(src),
@@ -250,10 +283,12 @@ def reconstruct(input_path: str | Path, output_dir: str | Path, name: str | None
         "images_registered": sfm.num_registered,
         "sparse_points": sfm.num_points,
         "up_aligned": sfm.aligned_up,
+        "camera_candidates": sfm.candidates,
         "seg_masks": seg_raw is not None,
         "seg_stats": seg.stats if seg else None,
         "mask_check": mask_check,
         "silhouette": silhouette,
+        "quality": quality,
         "color": color,
         "dense": {**fusion, "densify_max_resolution": mvs.max_resolution},
         "mesh": info,

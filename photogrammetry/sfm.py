@@ -24,6 +24,7 @@ class SfmResult:
     aligned_up: bool
     depth_dir: Path | None = None  # 깊이맵용 부분 모델 (None이면 dense_dir)
     model_dir: Path | None = None  # 왜곡 보정 전 모델
+    candidates: dict | None = None  # 사진 입력: 카메라 해 후보와 고른 것 (photomatch.py)
 
 
 def _count_bin(path: Path) -> int:
@@ -207,8 +208,10 @@ def _poses_ok(model: Path | None, n_reg: int, num_input: int) -> bool:
 
 
 def run_sfm(colmap: Path, images_dir: Path, work: Path, cfg: PipelineConfig,
-            single_camera: bool, ordered: bool = False, laps: Laps | None = None) -> SfmResult:
-    """ordered: 파일명 순서 = 촬영 순서 (영상). laps: 하위 단계 시간 기록."""
+            single_camera: bool, ordered: bool = False, laps: Laps | None = None, photo_match=None) -> SfmResult:
+    """ordered: 파일명 순서 = 촬영 순서 (영상). laps: 하위 단계 시간 기록.
+
+    photo_match: 사진 입력의 학습 매칭 작업 (photomatch.PhotoMatchJob). 있으면 여기서 만든 SIFT 해와 견주어 고른다."""
     laps = laps or Laps()
     bin_dir = colmap.parent
     logf = work / "colmap.log"
@@ -317,7 +320,7 @@ def run_sfm(colmap: Path, images_dir: Path, work: Path, cfg: PipelineConfig,
     try:
         model, n_reg = map_sparse("sparse")
     except ToolError:
-        if not used_pairs:
+        if not used_pairs and photo_match is None:
             raise
         model, n_reg = None, 0
     laps.lap("map")
@@ -330,6 +333,8 @@ def run_sfm(colmap: Path, images_dir: Path, work: Path, cfg: PipelineConfig,
         laps.lap("map_full")
         if n2 > n_reg:
             model, n_reg = model2, n2
+    if photo_match is not None:
+        model, n_reg = photo_match.choose(colmap, db, model, n_reg, laps)
     if model is None:
         raise ToolError("SfM 복원 실패: 카메라 포즈를 추정하지 못했습니다.")
 
@@ -376,6 +381,7 @@ def run_sfm(colmap: Path, images_dir: Path, work: Path, cfg: PipelineConfig,
 
     n_pts = _count_bin(dense / "sparse" / "points3D.bin")
     log.info("희소 점군: %d points", n_pts)
-    return SfmResult(dense, num_input, n_reg, n_pts, aligned, depth_dir, model)
+    return SfmResult(dense, num_input, n_reg, n_pts, aligned, depth_dir, model,
+                     photo_match.info if photo_match is not None else None)
 
 

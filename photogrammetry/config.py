@@ -55,6 +55,8 @@ class PipelineConfig:
     feature_max_num: int = 0
     exhaustive_match_max: int = 200      # 초과 시 sequential 매칭
     photo_focal_ratio: float = 0.7       # 사진 입력에 EXIF 초점거리가 없을 때 초기값 = 긴 변 × 이 값 (휴대폰 기본 카메라). 0 = COLMAP 기본(1.2)
+    photo_matching: str = "learned"      # 사진 입력의 대응점. learned: SIFT 해와 학습 매칭(DISK + LightGlue) 해 중 물체 마스크와
+                                         # 가장 맞는 것을 고른다 (GPU 워커, +40~70초) | sift: SIFT만
     sequential_overlap: int = 20
     video_pair_matching: bool = False    # 영상: 이웃·루프·희소 전역 쌍만 매칭
     video_pair_window: int = 10

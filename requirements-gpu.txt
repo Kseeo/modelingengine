@@ -1,10 +1,12 @@
-# 분할(Grounding DINO + SAM, BiRefNet)·발 형상 정합·2DGS(gsplat) 워커용 파이썬 환경. PG_GPU_PYTHON으로 지정.
+# 분할(Grounding DINO + SAM, BiRefNet)·사진 입력의 학습 매칭(DISK + LightGlue)·발 형상 정합·2DGS(gsplat) 워커용 파이썬 환경.
+# PG_GPU_PYTHON으로 지정.
 # torch는 드라이버에 맞는 CUDA 빌드를 먼저 설치 (예: pip install torch --index-url https://download.pytorch.org/whl/cu121)
 # gsplat은 torch/CUDA 버전에 맞는 휠 (예: --index-url https://docs.gsplat.studio/whl/pt22cu121). dense_method="fused"에서만 쓴다
 torch
 gsplat
 transformers<4.50
 timm
+# kornia: BiRefNet과 학습 매칭(kornia.feature의 DISK·LightGlue, 0.8.2에서 확인)이 쓴다
 kornia
 einops
 scikit-image
